@@ -69,6 +69,17 @@ func (a *controllerAuth) verify(header string, body []byte, now int64) bool {
 	return true
 }
 
+// This is public metadata, not a bearer credential. Including it in 401
+// responses lets clients authenticate on an endpoint-only MCP transport.
+func (a *controllerAuth) challenge() string {
+	return a.session + "." + strconv.FormatInt(time.Now().Unix(), 10)
+}
+
+func (a *controllerAuth) unauthorized(w http.ResponseWriter, message string) {
+	w.Header().Set("WWW-Authenticate", `PhoneSignature challenge="`+a.challenge()+`"`)
+	http.Error(w, message, http.StatusUnauthorized)
+}
+
 func (a *controllerAuth) protect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -76,10 +87,10 @@ func (a *controllerAuth) protect(next http.Handler) http.Handler {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		// This public nonce grants no access. No phone info is disclosed.
+		// Keep compatibility with the 1.1.0 client.
 		if r.URL.Path == "/session" && r.Method == "GET" {
 			w.Header().Set("Content-Type", "text/plain")
-			_, _ = io.WriteString(w, a.session+"."+strconv.FormatInt(time.Now().Unix(), 10))
+			_, _ = io.WriteString(w, a.challenge())
 			return
 		}
 		if r.URL.Path != "/mcp" {
@@ -92,7 +103,7 @@ func (a *controllerAuth) protect(next http.Handler) http.Handler {
 			return
 		}
 		if len(r.Header.Values("X-Controller-Proof")) != 1 {
-			http.Error(w, "controller proof required", 401)
+			a.unauthorized(w, "controller proof required")
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
@@ -101,7 +112,7 @@ func (a *controllerAuth) protect(next http.Handler) http.Handler {
 			return
 		}
 		if !a.verify(r.Header.Get("X-Controller-Proof"), body, time.Now().Unix()) {
-			http.Error(w, "invalid or expired controller proof", 401)
+			a.unauthorized(w, "invalid or expired controller proof")
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))

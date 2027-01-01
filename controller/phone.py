@@ -62,14 +62,31 @@ class Proof(httpx.Auth):
         yield request
 
 
+async def get_challenge(client, root):
+    # An empty, unsigned request can never invoke a tool. Only accept the
+    # expected 401 challenge, and never automatically replay a tool call.
+    response = await client.post(root + "/mcp", json={})
+    if response.status_code != 401:
+        response.raise_for_status()
+        raise RuntimeError("MCP server did not require controller authentication")
+    header = response.headers.get("WWW-Authenticate", "")
+    match = re.fullmatch(r'PhoneSignature challenge="([0-9a-f]{48}\.[0-9]{1,12})"', header)
+    if match:
+        return match.group(1)
+    if not header and response.text.strip() == "controller proof required":
+        # Legacy 1.1.0 server. Only the public challenge can come from here.
+        legacy = await client.get(root + "/session")
+        legacy.raise_for_status()
+        return legacy.text
+    raise RuntimeError("Missing or malformed phone authentication challenge")
+
+
 async def invoke(url, key, tool="list", params=None):
     if tool != "list" and tool not in ALLOWED:
         raise ValueError("Unknown assistance tool")
     root = base_url(url)
     async with httpx.AsyncClient(timeout=httpx.Timeout(85, connect=12), follow_redirects=False) as client:
-        challenge = await client.get(root + "/session")
-        challenge.raise_for_status()
-        client.auth = Proof(key, challenge.text)
+        client.auth = Proof(key, await get_challenge(client, root))
         async with streamable_http_client(root + "/mcp", http_client=client,
                                           terminate_on_close=False) as (reader, writer, _):
             async with ClientSession(reader, writer) as mcp:

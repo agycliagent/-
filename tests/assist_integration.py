@@ -12,10 +12,45 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from adb_integration import FAKE_ADB, SERIAL
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from controller.phone import ALLOWED, Proof, invoke, load_key
+from controller.phone import ALLOWED, Proof, get_challenge, invoke, load_key
+
+
+async def check_handshake():
+    value = "a" * 48 + ".1234567890"
+    root = "https://unit-test.trycloudflare.com"
+    log = []
+    def respond(request):
+        log.append((request.method, request.url.path))
+        assert "X-Controller-Proof" not in request.headers
+        if request.url.path == "/session":
+            return httpx.Response(403)
+        assert request.method == "POST" and request.content == b"{}"
+        return httpx.Response(401, headers={"WWW-Authenticate": f'PhoneSignature challenge="{value}"'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        assert await get_challenge(client, root) == value
+        assert log == [("POST", "/mcp")]
+
+    def legacy(request):
+        if request.url.path == "/session":
+            return httpx.Response(200, text=value)
+        return httpx.Response(401, text="controller proof required\n")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(legacy)) as client:
+        assert await get_challenge(client, root) == value
+
+    for code, header in [(200, ""), (401, "Bearer"), (401, 'PhoneSignature challenge="invalid"'), (403, "")]:
+        def refuse(request):
+            assert request.url.path == "/mcp"
+            return httpx.Response(code, headers={"WWW-Authenticate": header})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as client:
+            try:
+                await get_challenge(client, root)
+            except (RuntimeError, httpx.HTTPStatusError):
+                continue
+            raise AssertionError("unexpected authentication response accepted")
 
 
 async def check(binary, root):
+    await check_handshake()
     key = load_key(root / "test.key", True)
     assert key.private_bytes_raw() == load_key(root / "test.key").private_bytes_raw()
     pub = key.public_key().public_bytes_raw().hex()
@@ -30,7 +65,9 @@ async def check(binary, root):
         assert "Bearer" not in app.before
         url = f"http://127.0.0.1:{port}"
         async with httpx.AsyncClient(trust_env=False, timeout=8) as client:
-            challenge = (await client.get(url + "/session")).text
+            challenge = await get_challenge(client, url)
+            legacy = (await client.get(url + "/session")).text
+            assert challenge.split(".")[0] == legacy.split(".")[0]
             def signed(key, body=b"{}"):
                 req = client.build_request("POST", url + "/mcp", content=body)
                 return next(Proof(key, challenge).auth_flow(req))
