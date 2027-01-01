@@ -8,3 +8,8 @@ __pycache__/
 *.key
 *.pem
 .phone-client/
+*.jks
+*.p12
+*.keystore
+*.idsig
+apk/build/

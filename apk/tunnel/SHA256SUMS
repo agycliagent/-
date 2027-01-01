@@ -1,0 +1,3 @@
+f7c979df4bbb8744acfe2231c86230856f7c2f322a933183b20c276944d9b1ae  arm64-v8a/libcloudflared.so
+acb08b4efbfa420f67ef0ae321de21cec9d1d307ade04f213c914ed68ff10401  x86_64/libcloudflared.so
+3c83e285e97f5c2caaca73d7dd5e5f2a157cd558dfde0f3bf649d6688b518868  CLOUDFLARED_NOTICES.txt

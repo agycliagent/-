@@ -1,0 +1,129 @@
+package cn.local.phoneassist;
+
+import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.Intent;
+import android.graphics.Rect;
+import android.os.Build;
+import android.provider.Settings;
+import android.util.DisplayMetrics;
+import android.view.View;
+import org.json.JSONObject;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
+
+/** Keep operations closed and typed. Only the phone UI can dispatch one. */
+final class Actions {
+    static final class Operation {
+        final String title,detail;
+        private final String input;
+        private Operation(String title,String detail,String input){
+            this.title=title;this.detail=detail;this.input=input;
+        }
+        boolean privileged(){return input!=null;}
+    }
+    static Rect screen(Activity activity){
+        if(Build.VERSION.SDK_INT>=30)return new Rect(activity.getWindowManager().getMaximumWindowMetrics().getBounds());
+        DisplayMetrics m=new DisplayMetrics();
+        activity.getWindowManager().getDefaultDisplay().getRealMetrics(m);
+        return new Rect(0,0,m.widthPixels,m.heightPixels);
+    }
+    private static int number(JSONObject args,String name,int lo,int hi){
+        Object v=args.opt(name);
+        if(!(v instanceof Integer)||(int)v<lo||(int)v>hi)throw new IllegalArgumentException("坐标或时长超出允许范围");
+        return (Integer)v;
+    }
+    static boolean sameOutsidePane(Rect app,int x,int y,int u,int v){
+        return (x<app.left&&u<app.left)||(x>=app.right&&u>=app.right)
+            ||(y<app.top&&v<app.top)||(y>=app.bottom&&v>=app.bottom);
+    }
+    static Operation plan(Activity a,AssistService.Request req,boolean gestures){
+        JSONObject p=req.params;
+        switch(req.tool){
+            case "phone_identity":return new Operation("读取应用身份","执行 id，返回本应用的 UID、用户组和安全上下文。",null);
+            case "phone_display":return new Operation("读取屏幕尺寸","仅返回当前方向的屏幕宽高，不读取屏幕内容。",null);
+            case "phone_settings":return new Operation("打开系统设置","打开设置首页，不更改任何设置。",null);
+        }
+        if(!gestures)throw new IllegalArgumentException("本次未开启按键与手势");
+        if(req.tool.equals("phone_key")){
+            String key=p.optString("key","");
+            switch(key){
+                case "home":return new Operation("返回桌面","通过 Magisk 按一次主页键。","keyevent KEYCODE_HOME");
+                case "recents":return new Operation("打开最近任务","通过 Magisk 按一次最近任务键。","keyevent KEYCODE_APP_SWITCH");
+                case "back":return new Operation("按返回键","返回键作用于当前焦点窗口，可能关闭协助页面。","keyevent KEYCODE_BACK");
+                default:throw new IllegalArgumentException("不支持的按键");
+            }
+        }
+        boolean tap=req.tool.equals("phone_tap");
+        if(!tap&&!req.tool.equals("phone_swipe"))throw new IllegalArgumentException("不支持的操作");
+        if(!a.isInMultiWindowMode())throw new IllegalArgumentException("需要先将目标应用与手机协助分屏，再重新发起操作");
+        Rect screen=screen(a);
+        int x=number(p,tap?"x":"x1",0,screen.width()-1);
+        int y=number(p,tap?"y":"y1",0,screen.height()-1);
+        int u=tap?x:number(p,"x2",0,screen.width()-1);
+        int v=tap?y:number(p,"y2",0,screen.height()-1);
+        View decor=a.getWindow().getDecorView();
+        int[] pos=new int[2];decor.getLocationOnScreen(pos);
+        Rect self=new Rect(pos[0],pos[1],pos[0]+decor.getWidth(),pos[1]+decor.getHeight());
+        if(self.isEmpty()||!sameOutsidePane(self,x,y,u,v))throw new IllegalArgumentException("操作与协助窗口重叠，已拒绝");
+        String from="("+x+", "+y+")";
+        if(tap)return new Operation("点击另一窗口","屏幕坐标 "+from+"。确认该位置安全后再允许。","tap "+x+" "+y);
+        int ms=number(p,"duration_ms",50,3000);
+        return new Operation("滑动另一窗口",from+" → ("+u+", "+v+")，持续 "+ms+" 毫秒。",
+                "swipe "+x+" "+y+" "+u+" "+v+" "+ms);
+    }
+    static boolean unlocked(Activity activity){
+        return !activity.getSystemService(KeyguardManager.class).isDeviceLocked();
+    }
+    static boolean testRoot()throws Exception{
+        return "0".equals(run(18,"su","-c","/system/bin/id -u").trim());
+    }
+    static void perform(Activity a,AssistService svc,AssistService.Request req,Operation reviewed){
+        if(!unlocked(a)||!a.hasWindowFocus()||a.isFinishing()||a.isDestroyed()){
+            svc.answer(req,false,"请解锁并在应用内重新确认");return;
+        }
+        final Operation op;
+        try{
+            op=plan(a,req,svc.gestures);
+            if(!op.detail.equals(reviewed.detail)||!op.title.equals(reviewed.title))throw new IllegalArgumentException();
+        }catch(IllegalArgumentException e){svc.answer(req,false,"窗口发生变化，已取消");return;}
+        if(!svc.begin(req))return;
+        if(req.tool.equals("phone_display")){
+            Rect area=screen(a);svc.answer(req,true,area.width()+"x"+area.height());return;
+        }
+        if(req.tool.equals("phone_settings")){
+            try{a.startActivity(new Intent(Settings.ACTION_SETTINGS));svc.answer(req,true,"Opened Android Settings");}
+            catch(Exception e){svc.answer(req,false,"无法打开系统设置");}
+            return;
+        }
+        new Thread(()->{
+            try{
+                final String value;
+                if(op.privileged()){
+                    // The input tail only consists of fixed literals and bounded Java integers.
+                    // No shell text, app package, path or flags come from the peer.
+                    run(8,"su","-c","/system/bin/input "+op.input);
+                    value="Input command completed; verify the screen on the phone.";
+                }else if(req.tool.equals("phone_identity")){
+                    value=run(4,"/system/bin/id").trim();
+                    if(!value.contains("uid="))throw new IOException();
+                }else throw new IOException();
+                a.runOnUiThread(()->svc.answer(req,true,value));
+            }catch(Exception e){a.runOnUiThread(()->svc.answer(req,false,"未确认操作结果，请先检查手机状态"));}
+        },"approved-action").start();
+    }
+    private static String run(int timeout,String... args)throws Exception{
+        java.lang.Process p=new ProcessBuilder(args).redirectErrorStream(true).start();
+        try{
+            p.getOutputStream().close();
+            if(!p.waitFor(timeout,TimeUnit.SECONDS)||p.exitValue()!=0)throw new IOException();
+            try(InputStream in=p.getInputStream()){
+                byte[] data=new byte[4096];int size=0,n;
+                while(size<data.length&&(n=in.read(data,size,data.length-size))>0)size+=n;
+                if(size==data.length)throw new IOException();
+                return new String(data,0,size,StandardCharsets.UTF_8);
+            }
+        }finally{if(p.isAlive())p.destroyForcibly();}
+    }
+}
