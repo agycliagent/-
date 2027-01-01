@@ -4,10 +4,10 @@
 
 ## Termux 一条命令安装并启动
 
-在普通 Termux 终端粘贴下方整行。无需提前下载、共享存储权限或 su。当前版本为 **1.1.0**。如果以前看到临时路径被当作“未知子命令”，请使用本页的新命令直接重装。
+在普通 Termux 终端粘贴下方整行。无需提前下载、共享存储权限或 su。当前版本为 **1.1.1**。如果以前看到临时路径被当作“未知子命令”，请使用本页的新命令直接重装。
 
 ```sh
-(v=f5c57a7026b3935257ece32995ef419eb86a3d77; f=$(mktemp) && trap 'rm -f "$f"' EXIT && (curl -fL --connect-timeout 8 "https://raw.githubusercontent.com/agycliagent/-/$v/android-shell-mcp.sh" -o "$f" || curl -fL --retry 2 "https://cdn.jsdelivr.net/gh/agycliagent/-@$v/android-shell-mcp.sh" -o "$f") && echo "348d3da17c28ca8b83e55bdb0d7dfcd013a150b4c92edffd81f217e284031e59  $f" | sha256sum -c - && sh "$f" --with-adb) && android-shell-mcp http --mode both
+(v=56b82cc5b98186fe24d78ca3d051b1f1fe2fb504; f=$(mktemp) && trap 'rm -f "$f"' EXIT && (curl -fL --connect-timeout 8 "https://raw.githubusercontent.com/agycliagent/-/$v/android-shell-mcp.sh" -o "$f" || curl -fL --retry 2 "https://cdn.jsdelivr.net/gh/agycliagent/-@$v/android-shell-mcp.sh" -o "$f") && echo "28393462c30c3481adfc941ed78e716945ce33ddf36edab73e3d675b2ab4fc64  $f" | sha256sum -c - && sh "$f" --with-adb) && android-shell-mcp http --mode both
 ```
 
 安装命令先从 GitHub 下载固定版本，连接失败时改从 jsDelivr 下载。只有完整脚本的 SHA-256 匹配才会运行。安装器自检通过后按需安装 android-tools 并启动本机服务。看到 `http://127.0.0.1:8765/mcp` 后保持终端开启，令牌只填到可信客户端。首次使用无线 ADB 仍需在手机设置里配对。按 Ctrl+C 停止，之后用 `android-shell-mcp http --mode both` 重新启动。
@@ -29,7 +29,7 @@ python3 controller/phone.py --new-key --key "$HOME/.phone-client/controller.key"
 (command -v cloudflared >/dev/null || pkg install -y cloudflared) && android-shell-mcp assist --mode both --quick-tunnel --controller-key PUBLIC_KEY
 ```
 
-**验证。** 等待“临时隧道已连通”，将本次协助地址单独交给控制端。控制端把下面的示例地址换成实际地址，首先检查已注册的工具，再验证终端身份。服务只接受控制端签名的 MCP 请求，签名绑定本次会话和请求正文。`/session` 返回公开随机值和时间，不授予调用权限。
+**验证。** 等待“临时隧道已连通”，将本次协助地址单独交给控制端。控制端把下面的示例地址换成实际地址，首先检查已注册的工具，再验证终端身份。服务只接受控制端签名的 MCP 请求，签名绑定本次会话和请求正文。1.1.1 客户端先向同一个 `/mcp` 地址发一条不包含工具调用的无签名请求，从 401 响应的 `WWW-Authenticate` 头读取公开随机值和时间，再对后续 MCP 请求签名。这个公开值不授予调用权限。旧版客户端还可以使用 `/session`。
 
 ```sh
 url='https://example.trycloudflare.com/mcp'
@@ -51,6 +51,14 @@ python3 controller/phone.py --key "$HOME/.phone-client/controller.key" --url "$u
 远程协助不提供自由 shell、su、截屏或自动授权。首次使用无线 ADB 请按下文配对，并确认唯一在线设备就是本机。触屏操作以批准时的实际画面为准，建议分屏显示 Termux 和目标应用，留意软键盘和弹窗。无法确认目标时请拒绝。请求超时后先检查实际状态，避免重复操作。
 
 按 Ctrl+C 或等待服务启动满 60 分钟，协助进程和该隧道会停止，已安装的软件和 ADB 配对保留。新会话会生成新地址并作废上次的签名。第三方服务、网络限制或系统结束 Termux 均可能导致中断。请勿公开分享协助地址。
+
+### 对手机上其他应用的影响
+
+服务在 Termux 内运行，只监听本机回环地址，不注册无障碍服务、悬浮窗或系统 VPN。启动协助不会自动打开无线调试、配对设备、调用 su 或操作其他应用。仅验证 `phone_identity` 时无需打开无线调试。
+
+[Android 的安全指南](https://developer.android.com/privacy-and-security/security-tips)说明其他应用可能连接同一设备的本机端口。因此回环地址只限制网络访问范围，仍需要签名和手机确认。启用 ADB 后，点击和滑动会直接影响当前屏幕。已有 root、引导加载程序状态和系统完整性等条件，也可能影响使用 [Google Play Integrity](https://developer.android.com/google/play/integrity/verdicts) 的应用。具体应用是否限制服务取决于该应用的策略。
+
+如需排查兼容性，保持网络、系统设置和应用版本不变，比较关闭协助、启动后空闲、再次关闭的表现。只进行非敏感的正常操作，不提交交易。出现风险提示时停止，记录原文和出现阶段。停止协助不撤销已有 root 或调试设置。
 
 ## 手动安装或离线安装
 
