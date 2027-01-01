@@ -16,16 +16,18 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const version = "1.0.1"
+const version = "1.1.0"
 
 //go:embed THIRD_PARTY_NOTICES.txt
 var thirdPartyNotices string
 
 type options struct {
-	mode   string
-	serial string
-	su     bool
-	port   int
+	mode       string
+	serial     string
+	su         bool
+	port       int
+	controller string
+	quick      bool
 }
 
 func (o options) local() bool { return o.mode == "local" || o.mode == "both" }
@@ -116,9 +118,11 @@ func doctor(ctx context.Context, o options, b *bridge) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `android-shell-mcp [stdio|http|doctor|version|licenses] [选项]
+	fmt.Fprintln(os.Stderr, `android-shell-mcp [stdio|http|assist|doctor|version|licenses] [选项]
   stdio   供可信本地 MCP 客户端启动（默认）
   http    在本机 127.0.0.1 前台运行，临时令牌 + 每条命令终端确认
+  assist  前台受限协助，需 --controller-key 公钥，60 分钟后自动停止
+  --quick-tunnel  仅 assist 可用，通过 Cloudflare 建立一次性 HTTPS 通道
   doctor  读取身份和 Android 版本，不执行 su
   --mode local|adb|both   安卓默认 local，电脑默认 adb
   --serial SERIAL         固定 adb 目标，多个设备时必填
@@ -141,7 +145,7 @@ func start(ctx context.Context, args []string) error {
 	case "help":
 		usage()
 		return nil
-	case "stdio", "doctor", "http":
+	case "stdio", "doctor", "http", "assist":
 	default:
 		return fmt.Errorf("未知子命令 %q，运行 android-shell-mcp help 查看用法", sub)
 	}
@@ -155,7 +159,13 @@ func start(ctx context.Context, args []string) error {
 	fs.StringVar(&o.mode, "mode", mode, "")
 	fs.StringVar(&o.serial, "serial", "", "")
 	fs.BoolVar(&o.su, "su", false, "")
-	fs.IntVar(&o.port, "port", 8765, "")
+	defaultPort := 8765
+	if sub == "assist" {
+		defaultPort = 18765
+		fs.BoolVar(&o.quick, "quick-tunnel", false, "")
+		fs.StringVar(&o.controller, "controller-key", "", "Ed25519 public key")
+	}
+	fs.IntVar(&o.port, "port", defaultPort, "")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -175,8 +185,17 @@ func start(ctx context.Context, args []string) error {
 	switch sub {
 	case "doctor":
 		return doctor(ctx, o, b)
+	case "assist":
+		if os.Getuid() == 0 || o.su {
+			return errors.New("协助模式只接受普通用户，不支持 su")
+		}
+		auth, err := newControllerAuth(o.controller)
+		if err != nil {
+			return err
+		}
+		return serveHTTP(ctx, o, b, auth)
 	case "http":
-		return serveHTTP(ctx, o, b)
+		return serveHTTP(ctx, o, b, nil)
 	default:
 		return newServer(o, b).Run(keepLifetime(ctx), &mcp.StdioTransport{})
 	}

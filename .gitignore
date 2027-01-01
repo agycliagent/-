@@ -5,3 +5,6 @@
 *.token
 .env
 __pycache__/
+*.key
+*.pem
+.phone-client/
