@@ -28,7 +28,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const appVersion = "1.3.0"
+const appVersion = "1.4.0"
 
 func randomHex(n int) string { b := make([]byte, n); rand.Read(b); return hex.EncodeToString(b) }
 
@@ -259,7 +259,7 @@ type requestLifetime struct {
 
 func (p *phone) handler(auth *controllerAuth, gestures bool) http.Handler {
 	s := mcp.NewServer(&mcp.Implementation{Name: "android-phone-assist", Version: appVersion}, &mcp.ServerOptions{
-		Instructions: "Each call needs fresh, visible user approval. Never approve security prompts, handle passwords or payments, or retry an uncertain operation. Taps and swipes require split screen and owner verification."})
+		Instructions: "The phone owner selects session consent or per-call approval. Settings and optional input require the unlocked, focused assistance app. Input is supervised, with taps and swipes only in split screen. Never interact with security prompts, passwords or payments. Never retry uncertain operations."})
 	s.AddReceivingMiddleware(p.watchController)
 	register[none](p, s, "phone_identity", "Read the app identity with id, as the normal Android app user.")
 	register[none](p, s, "phone_display", "Read display bounds in physical pixels for the current rotation.")

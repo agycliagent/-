@@ -256,6 +256,20 @@ async def invoke(url, key, tool="list", params=None):
 
 def _tool_error(result):
     text = " ".join(item.get("text", "") for item in result.get("content", []))
+    # Never print the remote text. Distinguish a guarded refusal from
+    # an uncertain result without asking for another session grant.
+    for reason, explanation in [
+        ("请先点亮并解锁手机", "手机已锁定或熄屏，本次请求已拒绝，解锁后不会自动补做。"),
+        ("请将手机协助切回前台", "请把「手机协助」切到前台，本次请求已拒绝。"),
+        ("需要先将目标应用与手机协助分屏", "请把目标应用和「手机协助」分屏，并点回协助窗口。"),
+        ("请让协助窗口完整显示操作预告", "预告显示不全，请调整协助窗口大小。"),
+        ("已在手机取消", "手机持有者取消了操作。"),
+        ("已在通知栏拒绝", "手机持有者拒绝了操作。"),
+        ("本次操作已取消", "操作预告已中断，手机取消了本次请求。"),
+        ("操作预告已失效", "操作预告已失效，本次请求已取消。"),
+    ]:
+        if reason in text:
+            return explanation
     if "timed out" in text or "超时" in text:
         return "手机确认超时，请检查手机上的协助状态。"
     if any(word in text for word in ("declined", "denied on the local terminal", "已拒绝", "已在手机拒绝")):

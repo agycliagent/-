@@ -1,4 +1,4 @@
-# 在本机测试手机协助 1.3.0
+# 在本机测试手机协助 1.4.0
 
 `local_flow.py` 在 Linux 上运行一次 Android 13 交互测试。它读取指定 APK 的资源和清单，编译同版 Java 源码，并从 APK 中只提取 `libassist.so`。Robolectric 创建 Activity 和前台服务，服务调用 QEMU 运行该 ARM64 程序，再由仓库自带的 Python 控制端发出签名 MCP 请求。
 
@@ -43,10 +43,13 @@ cp -L "$ROOT/usr/lib/aarch64-linux-musl/libc.so" "$ROOT/system/bin/linker64"
 
 ```bash
 python3 "$FLOW/local_flow.py" --repo "$PWD" \
-  --apk dist/PhoneAssist-1.3.0-arm64.apk --r-java "$R_JAVA" \
+  --apk dist/PhoneAssist-1.4.0-arm64.apk --r-java "$R_JAVA" \
   --jars "$CACHE/jars" --android-jars "$CACHE/android" --sysroot "$ROOT"
 ```
 
-成功时退出码为 0，JUnit 显示 `OK (1 test)`。同一会话依次验证启动重试、自动复制和剪贴板敏感标记、手机回测与控制端验证的区别、读取屏幕尺寸、页面拒绝、通知拒绝、断线后取消请求、重连后重新验证、停止时回收两个进程。
+成功时退出码为 0，JUnit 显示 `OK (1 test)`。测试在同一界面依次创建两次会话，两次都检查启动重试、自动复制、剪贴板敏感标记、地址回测、签名验证和停止时的子进程回收。
 
-测试不运行实际 DEX，不安装到手机，不调用 Magisk，不测试公网可达性。返回的尺寸来自模拟的 Android 13 界面。
+1. 点「确定」授权本次协助，连续发送多条签名请求，全程不点「允许一次」。在前台和已开通知的后台读取屏幕尺寸，验证锁屏时拒绝读取。确认后台不能打开设置，回到前台后可以打开。模拟断线重连，检查重新验证签名。未配对的测试控制端在重连前后都应收到 HTTP 401。
+2. 停止后检查旧启动请求无法重启服务。重新点「开始协助」，先取消授权并检查服务未启动。再次开始时选择「逐次确认」，检查服务已更换会话标识且上次授权未沿用，依次测试页面允许、页面拒绝、通知拒绝、断线取消待处理请求和重连后重新确认。
+
+测试不运行实际 DEX，不安装到手机，不调用 Magisk，不测试公网可达性。返回的尺寸来自模拟的 Android 13 界面。设置操作只检查模拟系统收到的 Intent。

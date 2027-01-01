@@ -76,18 +76,33 @@ async def controller(action):
     # No production key path or real endpoint is accepted as input.
     td = Path(os.environ["FLOW_DIR"])
     sys.path.insert(0, os.environ["FLOW_REPO"])
-    from controller.phone import invoke
+    from controller.phone import ControllerError, invoke
     key = Ed25519PrivateKey.from_private_bytes((td / "temp-private").read_bytes())
     host = (td / "local-addr").read_text().strip()
     require(re.fullmatch(r"127[.]0[.]0[.]1:[0-9]+", host), "Expected loopback listener")
-    result = await asyncio.wait_for(invoke("http://" + host, key, "phone_display"), 20)
-    if action == "approve":
+    url = "http://" + host
+    if action == "unpaired":
+        try:
+            await asyncio.wait_for(invoke(url, Ed25519PrivateKey.generate(), "phone_display"), 15)
+        except ControllerError as exc:
+            require("401" in str(exc), "Expected failed signature verification")
+            print("Unpaired controller denied, HTTP 401")
+            return
+        raise RuntimeError("Unexpected response to unpaired controller")
+    tool = "phone_settings" if action in ("settings", "background-settings") else "phone_display"
+    result = await asyncio.wait_for(invoke(url, key, tool), 20)
+    if action == "settings":
+        require(not result["isError"] and result["structuredContent"]["exit_code"] == 0,
+                "Could not open Settings in the simulated foreground activity")
+        return
+    if action in ("approve", "display"):
         require(not result["isError"], "Approval failed")
         size = result["structuredContent"]["stdout"]
         require(re.fullmatch(r"[0-9]+x[0-9]+", size), "Expected dimensions")
         print("MCP returned simulated screen dimensions", size)
         return
-    expected = {"reject": ("已在手机拒绝",), "notify": ("已在通知栏拒绝",),
+    expected = {"background-settings": ("前台",), "locked": ("解锁",),
+                "reject": ("已在手机拒绝",), "notify": ("已在通知栏拒绝",),
                 "offline": ("网络中断", "phone connection interrupted")}
     require(result["isError"] and any(v in result["content"][0]["text"] for v in expected[action]),
             "Unexpected response for " + action)

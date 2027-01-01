@@ -32,13 +32,25 @@ public final class AssistService extends Service {
         return "连接已中断";
     }
     static boolean launching;
+    // A start Intent is not a reusable permission. Only a live UI decision can
+    // issue this one-use ticket. Nothing survives a process restart.
+    private static Intent launchGrant;
+    static void start(MainActivity owner,Intent intent){
+        launching=true;
+        intent.putExtra("ticket",java.util.UUID.randomUUID().toString())
+            .putExtra("validUntil",SystemClock.elapsedRealtime()+15000);
+        launchGrant=new Intent(intent);
+        try{
+            owner.startForegroundService(intent);
+        }catch(RuntimeException e){launchGrant=null;launching=false;throw e;}
+    }
     private final Handler main=new Handler(Looper.getMainLooper());
     private volatile boolean closed;
     private volatile java.lang.Process child;
     private volatile BufferedWriter input;
-    boolean gestures,verified,autoCopy,copied;
+    boolean gestures,verified,autoCopy,copied,sessionApproved,rootDenied;
     String url="",diagnostic="";
-    private String previous="";
+    private String previous="",challenge="";
     private EndpointCheck check;
     long expires;
     Request pending;
@@ -51,7 +63,16 @@ public final class AssistService extends Service {
     static void changed(){ if(observer!=null)observer.run(); }
     static final class Request {
         final String id,tool;
-        String geometry;
+        String geometry,label="";
+        Actions.Operation preview;
+        long runAt;
+        volatile boolean cancelled;
+        volatile java.lang.Process process;
+        void cancel(){
+            cancelled=true;
+            java.lang.Process p=process;
+            if(p!=null&&p.isAlive())p.destroyForcibly();
+        }
         final JSONObject params;
         final long deadline=SystemClock.elapsedRealtime()+40000;
         Request(JSONObject json)throws Exception{
@@ -64,7 +85,7 @@ public final class AssistService extends Service {
         super.onCreate();
         manager=getSystemService(NotificationManager.class);
         NotificationChannel c=new NotificationChannel(CHANNEL,"协助状态与操作确认",NotificationManager.IMPORTANCE_DEFAULT);
-        c.setDescription("显示连接状态，点击返回应用核对每次请求。");
+        c.setDescription("显示本次授权、操作与停止协助按钮。");
         manager.createNotificationChannel(c);
     }
     boolean hasAlerts(){
@@ -75,15 +96,16 @@ public final class AssistService extends Service {
         Intent intent=new Intent(this,AssistService.class).setAction(action).putExtra("session",sessionToken);
         if(req!=null)intent.putExtra("id",req.id);
         return PendingIntent.getService(this,req==null?sessionToken:req.id.hashCode(),intent,
-            PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_CANCEL_CURRENT);
+            PendingIntent.FLAG_IMMUTABLE|(req==null?0:PendingIntent.FLAG_CANCEL_CURRENT));
     }
     private Notification notice(){
         PendingIntent see=PendingIntent.getActivity(this,1,new Intent(this,MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP|Intent.FLAG_ACTIVITY_CLEAR_TOP),PendingIntent.FLAG_IMMUTABLE);
-        boolean ask=pending!=null&&!executing;
-        String title=ask?"请核对本次操作":url.isEmpty()?"正在建立协助连接":verified?"控制端已验证":"手机协助已开启";
-        String message=ask?"点击查看请求，40 秒内确认或拒绝":url.isEmpty()?status:
-            verified?"已验证本次会话的签名 · 点击管理":"点击复制地址，发给配对的控制端";
+        boolean ask=pending!=null&&!executing&&(!sessionApproved||pending.preview!=null);
+        String title=ask?(sessionApproved?"即将执行 · "+pending.preview.title:"请核对本次操作"):
+            url.isEmpty()?"正在建立协助连接":verified?(sessionApproved?"手机协助 · 本次已授权":"控制端已验证"):"手机协助已开启";
+        String message=ask?(sessionApproved?"可取消本次操作或停止协助":"点击查看请求，40 秒内确认或拒绝"):url.isEmpty()?status:
+            verified?(sessionApproved?status+" · 点击管理":"已验证本次会话的签名 · 点击管理"):"点击复制地址，发给配对的控制端";
         Notification.Builder b=new Notification.Builder(this,CHANNEL).setContentTitle(title)
             .setContentText(message).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setSmallIcon(R.drawable.notice).setContentIntent(see).setOngoing(true)
@@ -107,12 +129,20 @@ public final class AssistService extends Service {
             else if(pending!=null&&!executing&&pending.id.equals(i.getStringExtra("id")))answer(pending,false,"已在通知栏拒绝");
             return START_NOT_STICKY;
         }
-        launching=false;
         if(active!=null||closed)return START_NOT_STICKY;
-        String key=i.getStringExtra("key");
-        if(!validKey(key)){finish("请核对控制端公钥");return START_NOT_STICKY;}
-        gestures=i.getBooleanExtra("gestures",false);
-        autoCopy=i.getBooleanExtra("copy",false);
+        Intent grant=launchGrant;
+        boolean issued=launching&&grant!=null&&grant.getStringExtra("ticket").equals(i.getStringExtra("ticket"))
+            &&SystemClock.elapsedRealtime()<grant.getLongExtra("validUntil",0);
+        launching=false;launchGrant=null;
+        if(!validKey(i.getStringExtra("key"))){finish("请核对控制端公钥");return START_NOT_STICKY;}
+        if(!issued||!Actions.unlocked(this)){
+            finish("启动授权已失效，请重新开始");return START_NOT_STICKY;
+        }
+        String key=grant.getStringExtra("key");
+        gestures=grant.getBooleanExtra("gestures",false);
+        sessionApproved=grant.getBooleanExtra("sessionApproved",false);
+        rootDenied=grant.getBooleanExtra("rootDenied",false);
+        autoCopy=grant.getBooleanExtra("copy",false);
         active=this;lastIssue="";status="正在获取临时地址…";
         expires=SystemClock.elapsedRealtime()+3600000;
         try {startForeground(73,notice());}
@@ -200,12 +230,16 @@ public final class AssistService extends Service {
                     status="连接暂时失败，正在第 "+msg.getInt("attempt")+" 次尝试…";break;
                 case "online":
                     String address=msg.getString("url");
+                    String session=msg.optString("session","");
                     if(!EndpointCheck.valid(address))throw new IOException();
+                    if(sessionApproved&&!previous.isEmpty()&&(!previous.equals(address)||!challenge.equals(session))){
+                        finish("协助地址或会话已变更，请重新开始");return;
+                    }
                     if(!previous.isEmpty()&&!previous.equals(address)){
                         copied=false;autoCopy=false;verified=false;status="地址已更新，请复制新地址";
                     }else status=verified?"已收到控制端的有效签名":"地址已生成，等待控制端验证";
-                    previous=url=address;
-                    checkEndpoint(msg.optString("session",""));break;
+                    previous=url=address;challenge=session;
+                    checkEndpoint(session);break;
                 case "verified":
                     if(verified||url.isEmpty())return;
                     verified=true;cancelCheck();diagnostic="";
@@ -214,7 +248,10 @@ public final class AssistService extends Service {
                     break;
                 case "offline":
                     cancelCheck();url="";diagnostic="";verified=false;
-                    if(pending!=null&&!executing)answer(pending,false,"网络中断，已拒绝");
+                    if(pending!=null){
+                        pending.cancel();
+                        answer(pending,false,executing?"网络中断，请检查实际结果":"网络中断，已拒绝");
+                    }
                     if(closed)return;
                     status="网络中断，正在尝试重新连接…";break;
                 case "request":
@@ -223,10 +260,18 @@ public final class AssistService extends Service {
                         send(r,false,"当前无法接收新请求");return;
                     }
                     pending=r;
-                    main.postDelayed(expireRequest,40000);break;
+                    main.postDelayed(expireRequest,40000);
+                    if(sessionApproved){
+                        if(!verified){answer(r,false,"请先验证本次连接");return;}
+                        try{Actions.dispatch(this,r);}
+                        catch(IllegalArgumentException e){answer(r,false,e.getMessage());return;}
+                        if(pending!=r)return;
+                    }
+                    break;
                 case "clear":
                     if(pending==null||!pending.id.equals(msg.optString("id")))return;
                     main.removeCallbacks(expireRequest);
+                    pending.cancel();
                     pending=null;
                     status=executing?"请求已断开，请检查实际结果":"控制端已取消请求";
                     break;
@@ -237,7 +282,7 @@ public final class AssistService extends Service {
         }catch(Exception e){finish("协助通道发生异常，已安全断开");}
     }
     boolean begin(Request r){
-        if(closed||pending!=r||executing)return false;
+        if(closed||pending!=r||executing||r.cancelled||active!=this||url.isEmpty()||sessionApproved&&!verified)return false;
         checkRequest();
         if(closed||pending!=r)return false;
         main.removeCallbacks(expireRequest);
@@ -251,16 +296,19 @@ public final class AssistService extends Service {
         if(closed||r==null)return;
         if(running==r){executing=false;running=null;}
         if(pending!=r||executing)return;
-        main.removeCallbacks(expireRequest);pending=null;
+        main.removeCallbacks(expireRequest);pending=null;r.cancel();
         try{
             send(r,ok,value);
-            status=ok?"上次操作已完成":value;publish();
+            status=ok?"上次操作已完成"+(sessionApproved?" · "+r.label:""):value;publish();
         }catch(Exception e){finish("连接已中断");}
     }
     void finish(String reason){
         if(closed)return;
-        closed=true;launching=false;
+        closed=true;launching=false;launchGrant=null;
         if(active==this)active=null;
+        if(pending!=null)pending.cancel();
+        if(running!=null&&running!=pending)running.cancel();
+        sessionApproved=verified=gestures=autoCopy=false;challenge="";
         pending=null;running=null;executing=false;url="";previous="";status=reason;lastIssue=diagnosticCategory(reason);
         cancelCheck();main.removeCallbacksAndMessages(null);
         java.lang.Process p=child;

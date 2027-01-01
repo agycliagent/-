@@ -79,7 +79,12 @@ public class LoopbackRunner {
 
     @Override
     public String getHeaderField(String name) {
-      return loop.getHeaderField(name);
+      String value = loop.getHeaderField(name);
+      if ("WWW-Authenticate".equalsIgnoreCase(name) && value != null && value.contains(".")) {
+        // Record only the public session part, omitting the changing timestamp.
+        System.setProperty("phone.mock.session", value.substring(0, value.indexOf('.')));
+      }
+      return value;
     }
   }
 

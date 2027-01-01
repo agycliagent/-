@@ -7,6 +7,7 @@ import android.Manifest;
 import android.app.*;
 import android.content.*;
 import android.os.*;
+import android.provider.Settings;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
@@ -133,10 +134,46 @@ public class RealFlowTest {
     throw new AssertionError(label + " timed out, UI status: " + AssistService.status);
   }
 
-  void request(String type) throws Exception {
+  java.lang.Process controller(String type) throws IOException {
     String py = System.getenv("FLOW_PYTHON"), ctl = System.getenv("FLOW_CTL");
-    java.lang.Process client =
-        new ProcessBuilder(py, "-I", "-B", ctl, "--fixture-client", type).inheritIO().start();
+    return new ProcessBuilder(py, "-I", "-B", ctl, "--fixture-client", type).inheritIO().start();
+  }
+
+  void reconnect() throws Exception {
+    String before = System.clearProperty("phone.mock.session");
+    assertNotNull(before);
+    signal("simulate-offline");
+    await("offline", () -> s.url.isEmpty());
+    text("网络中断");
+    assertFalse(s.verified);
+    signal("simulate-online");
+    await("online", () -> !s.url.isEmpty());
+    await("reconnected self-check", () -> s.diagnostic.equals(EndpointCheck.OK));
+    assertTrue(before.equals(System.getProperty("phone.mock.session")));
+    assertFalse(s.verified);
+    System.out.println(
+        "Reconnected: app rechecked challenge and still requires verified controller");
+  }
+
+  void withoutReview(String type) throws Exception {
+    java.lang.Process client = controller(type);
+    try {
+      await(
+          type,
+          () -> {
+            assertNull("unexpected review prompt", find(root(), Button.class, "允许一次"));
+            return !client.isAlive();
+          });
+      assertEquals(0, client.exitValue());
+      assertNull(s.pending);
+      assertEquals(!type.equals("unpaired"), s.verified);
+    } finally {
+      if (client.isAlive()) client.destroyForcibly();
+    }
+  }
+
+  void request(String type) throws Exception {
+    java.lang.Process client = controller(type);
     try {
       await("Signed request", () -> s.pending != null || !client.isAlive());
       assertNotNull(s.pending);
@@ -159,16 +196,7 @@ public class RealFlowTest {
         idle();
         assertNull(s.pending);
       } else if (type.equals("offline")) {
-        signal("simulate-offline");
-        await("offline", () -> s.url.isEmpty());
-        text("网络中断");
-        assertFalse(s.verified);
-        signal("simulate-online");
-        await("online", () -> !s.url.isEmpty());
-        await("reconnected self-check", () -> s.diagnostic.equals(EndpointCheck.OK));
-        assertFalse(s.verified);
-        System.out.println(
-            "Reconnected: app rechecked challenge and still requires verified controller");
+        reconnect();
       }
       assertTrue(client.waitFor(10, TimeUnit.SECONDS));
       assertEquals(0, client.exitValue());
@@ -179,25 +207,21 @@ public class RealFlowTest {
     }
   }
 
-  @Test
-  public void signedMcpWithRealBridge() throws Exception {
-    assertEquals(
-        "Run via the isolated local_flow.py harness",
-        "ready",
-        System.getProperty("phone.mock.https"));
-    if (find(root(), Button.class, "配对控制端") != null) click("配对控制端");
-    else click("核对或更换公钥");
-    AlertDialog d = alert();
-    EditText field = find(d.getWindow().getDecorView(), EditText.class, null);
-    field.setText(read("temp-public"));
-    confirm(d, DialogInterface.BUTTON_POSITIVE);
-    shadowOf(app).grantPermissions(post);
+  Intent start(boolean once) throws Exception {
+    System.clearProperty("phone.mock.session");
+    Files.deleteIfExists(td.resolve("startup-attempt"));
     click("开始协助并复制地址");
+    AlertDialog permission = alert();
+    assertNull(shadowOf(app).getNextStartedService());
+    int choice = once ? DialogInterface.BUTTON_POSITIVE : DialogInterface.BUTTON_NEUTRAL;
+    assertEquals(once ? "确定" : "逐次确认", permission.getButton(choice).getText().toString());
+    confirm(permission, choice);
     Intent launch = shadowOf(app).getNextStartedService();
     assertNotNull(launch);
     assertTrue(read("temp-public").equals(launch.getStringExtra("key")));
     assertTrue(launch.getBooleanExtra("copy", false));
     assertFalse(launch.getBooleanExtra("gestures", true));
+    assertEquals(once, launch.getBooleanExtra("sessionApproved", false));
     prepareService();
     s.getApplicationInfo().nativeLibraryDir = td.toString();
     s.onStartCommand(launch, 0, 1);
@@ -214,14 +238,13 @@ public class RealFlowTest {
     assertFalse(s.verified);
     System.out.println(
         "Matched local session with empty unsigned challenge. Controller remains unverified.");
+    return launch;
+  }
+
+  void stop() throws Exception {
     long bridge = Long.parseLong(read("bridge-pid")), relay = Long.parseLong(read("stub-pid"));
     assertTrue(
         Files.exists(Paths.get("/proc/" + relay)) && Files.exists(Paths.get("/proc/" + bridge)));
-    request("approve");
-    request("reject");
-    request("notify");
-    request("offline");
-    request("approve");
     click("停止协助");
     assertNull(AssistService.active);
     await(
@@ -230,7 +253,77 @@ public class RealFlowTest {
             !Files.exists(Paths.get("/proc/" + relay))
                 && !Files.exists(Paths.get("/proc/" + bridge)));
     assertTrue(shadowOf(s).isStoppedBySelf());
+    sc.destroy();
+    sc = null;
     System.out.println(
         "Android service, real ARM64 bridge, stub relay: both child processes stopped");
+  }
+
+  @Test
+  public void signedMcpWithRealBridge() throws Exception {
+    assertEquals(
+        "Run via the isolated local_flow.py harness",
+        "ready",
+        System.getProperty("phone.mock.https"));
+    if (find(root(), Button.class, "配对控制端") != null) click("配对控制端");
+    else click("核对或更换公钥");
+    AlertDialog d = alert();
+    EditText field = find(d.getWindow().getDecorView(), EditText.class, null);
+    field.setText(read("temp-public"));
+    confirm(d, DialogInterface.BUTTON_POSITIVE);
+    shadowOf(app).grantPermissions(post);
+
+    Intent firstLaunch = start(true);
+    String firstSession = System.getProperty("phone.mock.session");
+    assertNotNull(firstSession);
+    withoutReview("unpaired");
+    withoutReview("display");
+    assertTrue(s.hasAlerts());
+    ac.pause();
+    withoutReview("display");
+    KeyguardManager lock = app.getSystemService(KeyguardManager.class);
+    shadowOf(lock).setIsDeviceLocked(true);
+    withoutReview("locked");
+    shadowOf(lock).setIsDeviceLocked(false);
+    withoutReview("background-settings");
+    ac.resume().windowFocusChanged(true);
+    idle();
+    assertNull(shadowOf(a).getNextStartedActivity());
+    reconnect();
+    withoutReview("unpaired");
+    withoutReview("display");
+    withoutReview("settings");
+    Intent settings = shadowOf(a).getNextStartedActivity();
+    assertNotNull(settings);
+    assertEquals(Settings.ACTION_SETTINGS, settings.getAction());
+    assertNull(shadowOf(a).getNextStartedActivity());
+    System.out.println("Repeated signed calls and foreground Settings intent with one consent");
+    stop();
+
+    // Same activity, same controller. A stopped grant may not survive the next Start.
+    prepareService();
+    s.getApplicationInfo().nativeLibraryDir = td.toString();
+    s.onStartCommand(new Intent(firstLaunch), 0, 1);
+    assertNull(AssistService.active);
+    assertNull(shadowOf(s).getLastForegroundNotification());
+    assertTrue(shadowOf(s).isStoppedBySelf());
+    sc.destroy();
+    sc = null;
+    System.out.println("Restart with stale Android launch intent rejected");
+
+    click("开始协助并复制地址");
+    confirm(alert(), DialogInterface.BUTTON_NEGATIVE);
+    assertNull(shadowOf(app).getNextStartedService());
+    assertNull(AssistService.active);
+    assertFalse(AssistService.launching);
+    start(false);
+    assertNotNull(System.getProperty("phone.mock.session"));
+    assertFalse(firstSession.equals(System.getProperty("phone.mock.session")));
+    request("approve");
+    request("reject");
+    request("notify");
+    request("offline");
+    request("approve");
+    stop();
   }
 }

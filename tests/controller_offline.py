@@ -192,6 +192,22 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class InputTests(unittest.TestCase):
+    def test_session_diagnostics_hide_untrusted_text(self):
+        for reason, expected in [
+            ("请先点亮并解锁手机", "已锁定"),
+            ("请将手机协助切回前台", "前台"),
+            ("需要先将目标应用与手机协助分屏", "分屏"),
+            ("请让协助窗口完整显示操作预告", "窗口大小"),
+            ("已在手机取消", "取消"),
+            ("已在通知栏拒绝", "拒绝"),
+            ("协助窗口已离开前台，本次操作已取消", "取消"),
+            ("操作预告已失效", "失效"),
+        ]:
+            with self.subTest(reason=reason):
+                message = phone._tool_error({"content": [{"text": "not completed on phone: " + reason + SECRET}]})
+                self.assertIn(expected, message)
+                self.assertNotIn(SECRET, message)
+
     def test_original_url(self):
         remote = "https://sample-1.trycloudflare.com"
         for root in [remote, remote + ":443", "http://127.0.0.1:1", "http://127.0.0.1:65535"]:

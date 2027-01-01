@@ -275,7 +275,7 @@ async def check(binary, root, profile):
         (root / "resume").touch()
         assert await event(proc, "online") == online
         await quiet(proc)
-        assert (await invoke(url, key))["version"] == "1.3.0"
+        assert (await invoke(url, key))["version"] == "1.4.0"
         assert await event(proc, "verified") == {"event": "verified"}
         await check_calls(proc, url, key, profile == "basic")
         if profile == "basic":

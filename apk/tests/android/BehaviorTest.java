@@ -69,6 +69,17 @@ public class BehaviorTest {
     void click(String title){Button b=button(title);assertTrue(b.isEnabled());assertTrue(b.performClick());idle();}
     AlertDialog alert(){idle();AlertDialog d=ShadowAlertDialog.getLatestAlertDialog();assertTrue(d!=null && d.isShowing());return d;}
     void confirm(AlertDialog dialog, int which) {assertTrue(dialog.getButton(which).performClick());idle();}
+    AlertDialog startDialog(){
+        click("开始协助并复制地址");
+        AlertDialog d=alert();
+        assertFalse(AssistService.launching);
+        assertNull(shadowOf(app).getNextStartedService());
+        assertEquals("确定",d.getButton(DialogInterface.BUTTON_POSITIVE).getText().toString());
+        assertEquals("取消",d.getButton(DialogInterface.BUTTON_NEGATIVE).getText().toString());
+        assertEquals("逐次确认",d.getButton(DialogInterface.BUTTON_NEUTRAL).getText().toString());
+        return d;
+    }
+    void acceptSession(){confirm(startDialog(),DialogInterface.BUTTON_POSITIVE);}
     void prepareService(){
         sc=Robolectric.buildService(AssistService.class).create();s=sc.get();
     }
@@ -94,6 +105,11 @@ public class BehaviorTest {
         return new JSONObject().put("event","request").put("tool",tool).put("id",id).put("args",new JSONObject(args));
     }
     JSONObject result() throws Exception {return new JSONObject(remote.toString().trim());}
+    void approvedSession() throws Exception {
+        session(false);s.sessionApproved=true;
+        receive(new JSONObject().put("event","verified"));
+        assertTrue(s.verified);
+    }
     Notification notification(){return shadowOf(app.getSystemService(NotificationManager.class)).getNotification(73);}
 
     @Test public void pairAndPersist() throws Exception {
@@ -121,8 +137,10 @@ public class BehaviorTest {
     @Test public void cancelRootAndNoAutoStart() {
         Switch sw=find(root(),Switch.class,null);
         assertFalse(sw.isChecked());sw.performClick();idle();
-        confirm(alert(),DialogInterface.BUTTON_NEGATIVE);
-        assertFalse(sw.isChecked());
+        assertTrue(find(root(),Switch.class,null).isChecked());
+        AlertDialog d=ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(d==null||!d.isShowing());
+        confirm(startDialog(),DialogInterface.BUTTON_NEGATIVE);
         a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});idle();
         assertFalse(AssistService.launching);
         assertNull(AssistService.active);
@@ -131,13 +149,14 @@ public class BehaviorTest {
 
     @Test public void launchWithoutNotificationPermission() throws Exception {
         shadowOf(app).denyPermissions(post);
-        click("开始协助并复制地址");
+        acceptSession();
         assertFalse(AssistService.launching);
         a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_DENIED});idle();
         assertTrue(AssistService.launching);
         Intent i=shadowOf(app).getNextStartedService();
         assertNotNull(i);
         assertTrue(AssistService.validKey(i.getStringExtra("key")));
+        assertTrue(i.getBooleanExtra("sessionApproved",false));
         assertFalse(i.getBooleanExtra("gestures",true));assertTrue(i.getBooleanExtra("copy",false));
         assertFalse(button("正在启动").isEnabled());
         shadowOf(a.getSystemService(NotificationManager.class)).setNotificationsEnabled(false);
@@ -147,10 +166,37 @@ public class BehaviorTest {
     }
     @Test public void launchWithNotificationPermission() {
         shadowOf(app).grantPermissions(post);
-        click("开始协助并复制地址");
+        acceptSession();
         Intent i=shadowOf(app).getNextStartedService();
         assertNotNull(i);assertEquals(AssistService.class.getName(),i.getComponent().getClassName());
+        assertTrue(i.getBooleanExtra("sessionApproved",false));
         assertTrue(AssistService.launching);
+        assertNull(shadowOf(app).getNextStartedService());
+    }
+    @Test public void manualModeRemainsAvailable() {
+        shadowOf(app).grantPermissions(post);
+        confirm(startDialog(),DialogInterface.BUTTON_NEUTRAL);
+        Intent i=shadowOf(app).getNextStartedService();
+        assertNotNull(i);assertFalse(i.getBooleanExtra("sessionApproved",false));
+        assertFalse(i.getBooleanExtra("gestures",true));
+        assertNull(shadowOf(app).getNextStartedService());
+    }
+    @Test public void dismissDoesNotSilentlyChooseConsent(){
+        shadowOf(app).denyPermissions(post);
+        startDialog().cancel();idle();
+        assertFalse(a.getSharedPreferences("controller",0).getBoolean("askedNotification",false));
+        ac.recreate();a=ac.get();idle();
+        confirm(startDialog(),DialogInterface.BUTTON_NEGATIVE);
+        assertFalse(AssistService.launching);assertNull(shadowOf(app).getNextStartedService());
+    }
+    @Test public void lockDuringAndroidPromptCancelsStart(){
+        shadowOf(app).denyPermissions(post);
+        acceptSession();
+        shadowOf(a.getSystemService(KeyguardManager.class)).setIsDeviceLocked(true);
+        a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});idle();
+        assertFalse(AssistService.launching);assertNull(shadowOf(app).getNextStartedService());
+        shadowOf(a.getSystemService(KeyguardManager.class)).setIsDeviceLocked(false);
+        confirm(startDialog(),DialogInterface.BUTTON_NEGATIVE);
         assertNull(shadowOf(app).getNextStartedService());
     }
     @Test public void rejectInvalidKey() {
@@ -164,7 +210,8 @@ public class BehaviorTest {
         prepareService();
         File empty=Files.createTempDirectory("no-binaries").toFile();
         s.getApplicationInfo().nativeLibraryDir=empty.getAbsolutePath();
-        s.onStartCommand(new Intent().putExtra("key",sample),0,1);
+        shadowOf(app).grantPermissions(post);acceptSession();
+        s.onStartCommand(shadowOf(app).getNextStartedService(),0,1);
         assertNotNull(shadowOf(s).getLastForegroundNotification());
         for(int n=0;n<100&&AssistService.active!=null;n++){Thread.sleep(10);idle();}
         assertNull(AssistService.active);
@@ -208,6 +255,84 @@ public class BehaviorTest {
         String prev=remote.toString();allow.performClick();idle();
         assertEquals(prev,remote.toString());
         click("停止协助");assertNull(AssistService.active);text("准备连接");
+    }
+
+    @Test public void sessionAllowsRepeatedDisplayCallsUntilStopped() throws Exception {
+        approvedSession();
+        for(int n=1;n<=3;n++){
+            String token=String.format(Locale.ROOT,"%032x",n);
+            receive(request("phone_display","{}").put("id",token));
+            assertNull(s.pending);assertNull(find(root(),Button.class,"允许一次"));
+            assertEquals(1,remote.toString().trim().split("\\r?\\n").length);
+            JSONObject out=result();
+            assertTrue(out.getBoolean("ok"));assertEquals(token,out.getString("id"));
+            assertTrue(out.getString("value").matches("[0-9]+x[0-9]+"));
+            assertEquals(1,notification().actions.length);
+            remote.getBuffer().setLength(0);
+        }
+        click("停止协助");assertFalse(s.sessionApproved);assertNull(AssistService.active);
+        receive(new JSONObject().put("event","verified"));
+        receive(request("phone_settings","{}"));
+        assertTrue(remote.toString().isEmpty());assertNull(shadowOf(a).getNextStartedActivity());
+        confirm(startDialog(),DialogInterface.BUTTON_NEGATIVE);
+        assertNull(shadowOf(app).getNextStartedService());
+    }
+    @Test public void notificationStopAlsoRevokesSessionConsent() throws Exception {
+        approvedSession();
+        Intent stop=shadowOf(notification().actions[0].actionIntent).getSavedIntent();
+        s.onStartCommand(stop,0,2);idle();
+        assertFalse(s.sessionApproved);assertNull(AssistService.active);
+        receive(request("phone_display","{}"));
+        assertTrue(remote.toString().isEmpty());
+    }
+    @Test public void expiredSessionCannotRunOrCarryConsent() throws Exception {
+        approvedSession();
+        s.expires=SystemClock.elapsedRealtime();
+        receive(request("phone_settings","{}"));
+        assertNull(AssistService.active);assertFalse(s.sessionApproved);assertNull(s.pending);
+        assertNull(shadowOf(a).getNextStartedActivity());assertTrue(remote.toString().isEmpty());
+    }
+    @Test public void sessionRequiresVerifiedController() throws Exception {
+        session(false);s.sessionApproved=true;
+        receive(request("phone_settings","{}"));
+        assertFalse(result().getBoolean("ok"));assertNull(s.pending);
+        receive(new JSONObject().put("event","verified"));
+        assertNull(shadowOf(a).getNextStartedActivity());
+    }
+    @Test public void sessionOpensSettingsOnceInForeground() throws Exception {
+        approvedSession();
+        receive(request("phone_settings","{}"));
+        assertTrue(result().getBoolean("ok"));assertNull(s.pending);
+        Intent settings=shadowOf(a).getNextStartedActivity();
+        assertNotNull(settings);
+        assertEquals(android.provider.Settings.ACTION_SETTINGS,settings.getAction());
+        assertNull(shadowOf(a).getNextStartedActivity());
+    }
+    @Test public void sessionNeverOpensSettingsFromBackground() throws Exception {
+        approvedSession();ac.pause();
+        receive(request("phone_settings","{}"));
+        assertFalse(result().getBoolean("ok"));assertNull(s.pending);
+        ac.resume().windowFocusChanged(true);idle();
+        assertNull(shadowOf(a).getNextStartedActivity());
+    }
+    @Test public void noSessionReadInBackgroundWithoutNotification() throws Exception {
+        approvedSession();
+        shadowOf(a.getSystemService(NotificationManager.class)).setNotificationsEnabled(false);
+        ac.pause();receive(request("phone_display","{}"));
+        assertFalse(result().getBoolean("ok"));assertNull(s.pending);
+        String refusal=remote.toString();
+        ac.resume().windowFocusChanged(true);idle();
+        assertEquals(refusal,remote.toString());
+    }
+    @Test public void sessionRejectsWhileLockedWithoutReplayingOnUnlock() throws Exception {
+        approvedSession();
+        KeyguardManager km=a.getSystemService(KeyguardManager.class);
+        shadowOf(km).setIsDeviceLocked(true);
+        receive(request("phone_display","{}"));
+        assertFalse(result().getBoolean("ok"));assertNull(s.pending);
+        String refusal=remote.toString();
+        shadowOf(km).setIsDeviceLocked(false);
+        AssistService.changed();idle();assertEquals(refusal,remote.toString());
     }
 
     @Test public void refusalOnLockedDevice() throws Exception {
@@ -309,23 +434,20 @@ public class BehaviorTest {
     }
 
     @Test public void rotatedDuringPermission() throws Exception {
-        // A test fixture models prior approval. The fixture does not execute su.
-        Field f=MainActivity.class.getDeclaredField("startState");f.setAccessible(true);
-        Object state=f.get(a);Field root=state.getClass().getDeclaredField("root");
-        root.setAccessible(true);root.set(state,true);
-        shadowOf(app).denyPermissions(post);click("开始协助");assertFalse(AssistService.launching);
+        shadowOf(app).denyPermissions(post);acceptSession();assertFalse(AssistService.launching);
         ac.recreate();a=ac.get();idle();
         a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});idle();
         Intent launch=shadowOf(app).getNextStartedService();
         assertNotNull(launch);
-        assertTrue(launch.getBooleanExtra("gestures",false));
+        assertTrue(launch.getBooleanExtra("sessionApproved",false));
+        assertFalse(launch.getBooleanExtra("gestures",true));
         a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});idle();
         assertNull(shadowOf(app).getNextStartedService());
     }
     @Test public void notifyPermissionNotAskedAgain(){
         shadowOf(app).denyPermissions(post);
         a.getSharedPreferences("controller",0).edit().putBoolean("askedNotification",true).commit();
-        click("开始协助");assertTrue(AssistService.launching);
+        acceptSession();assertTrue(AssistService.launching);
         assertNotNull(shadowOf(app).getNextStartedService());
     }
     @Test public void channelMuted() throws Exception {
@@ -420,5 +542,108 @@ public class BehaviorTest {
         old.putExtra("session",old.getIntExtra("session",0)+1);
         s.onStartCommand(old,0,2);
         assertSame(s,AssistService.active);
+    }
+    @Test public void userLeavingDuringPromptCancelsStart(){
+        shadowOf(app).denyPermissions(post);
+        acceptSession();a.onUserLeaveHint();ac.pause().stop();
+        a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});
+        ac.restart().start().resume().windowFocusChanged(true);idle();
+        assertNull(shadowOf(app).getNextStartedService());
+        assertFalse(AssistService.launching);
+        confirm(startDialog(),DialogInterface.BUTTON_NEGATIVE);
+    }
+    @Test public void permissionOverlayDoesNotCancelStart() {
+        shadowOf(app).denyPermissions(post);acceptSession();
+        a.onUserLeaveHint();ac.pause();
+        a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});
+        assertNull(shadowOf(app).getNextStartedService());
+        ac.resume().windowFocusChanged(true);idle();
+        Intent started=shadowOf(app).getNextStartedService();
+        assertNotNull(started);assertTrue(started.getBooleanExtra("sessionApproved",false));
+        assertNull(shadowOf(app).getNextStartedService());
+    }
+    @Test public void grantsCannotBeReused() throws Exception {
+        shadowOf(app).grantPermissions(post);acceptSession();
+        Intent launch=shadowOf(app).getNextStartedService();
+        assertNotNull(launch);
+        prepareService();
+        s.getApplicationInfo().nativeLibraryDir=Files.createTempDirectory("no-components").toString();
+        s.onStartCommand(launch,0,1);
+        for(int n=0;n<100&&AssistService.active!=null;n++){Thread.sleep(10);idle();}
+        assertNull(AssistService.active);sc.destroy();
+        prepareService();s.onStartCommand(launch,0,2);idle();
+        assertNull(AssistService.active);assertFalse(s.sessionApproved);
+        text("启动授权已失效");
+    }
+    @Test public void stopNotificationRemainsValidAcrossUpdates() throws Exception {
+        approvedSession();
+        PendingIntent stop=notification().actions[0].actionIntent;
+        receive(request("phone_display","{}"));
+        assertFalse(shadowOf(stop).isCanceled());
+        assertEquals(stop,notification().actions[0].actionIntent);
+        s.onStartCommand(shadowOf(stop).getSavedIntent(),0,1);idle();
+        assertNull(AssistService.active);
+    }
+    @Test public void approvedReconnectRequiresSameAddressAndVerification() throws Exception {
+        approvedSession();long expiry=s.expires;
+        receive(new JSONObject().put("event","offline"));
+        receive(new JSONObject().put("event","online").put("url","https://example-test.trycloudflare.com/mcp"));
+        receive(request("phone_display","{}"));
+        assertFalse(result().getBoolean("ok"));assertFalse(s.verified);
+        remote.getBuffer().setLength(0);
+        receive(new JSONObject().put("event","verified"));
+        receive(request("phone_display","{}"));assertTrue(result().getBoolean("ok"));
+        assertEquals(expiry,s.expires);
+        receive(new JSONObject().put("event","offline"));
+        receive(new JSONObject().put("event","online").put("url","https://other.trycloudflare.com/mcp"));
+        assertNull(AssistService.active);assertFalse(s.sessionApproved);
+    }
+    @Test public void challengeRotationEndsPriorApproval() throws Exception {
+        approvedSession();
+        receive(new JSONObject().put("event","offline"));
+        receive(new JSONObject().put("event","online").put("url","https://example-test.trycloudflare.com/mcp")
+            .put("session",String.join("",Collections.nCopies(48,"a"))));
+        assertNull(AssistService.active);assertFalse(s.sessionApproved);
+    }
+    @Test public void unselectedInputIsNotGranted() throws Exception {
+        approvedSession();receive(request("phone_key","{key:'home'}"));
+        assertNull(s.pending);assertFalse(result().getBoolean("ok"));
+        assertNull(find(root(),Button.class,"允许一次"));
+    }
+    void previewOnly()throws Exception{
+        approvedSession();s.gestures=true;
+        receive(request("phone_key","{key:'home'}"));waitMs(100);
+        assertNotNull(s.pending);assertNotNull(s.pending.preview);
+        assertTrue(s.pending.runAt>SystemClock.elapsedRealtime());
+        assertFalse(s.executing);
+        assertNull(find(root(),Button.class,"允许一次"));
+        button("取消本次操作");text("返回桌面");
+    }
+    @Test public void cancelPreviewKeepsSession() throws Exception {
+        previewOnly();waitMs(1000);
+        click("取消本次操作");assertTrue(s.sessionApproved);assertNull(s.pending);
+        waitMs(4000);assertFalse(result().getBoolean("ok"));assertFalse(s.executing);
+    }
+    @Test public void stopRevokesPreviewAndDelayedWork() throws Exception {
+        previewOnly();waitMs(500);
+        AssistService.Request r=s.pending;click("停止协助");waitMs(4000);
+        assertNull(s.pending);assertTrue(r.cancelled);
+        assertNull(AssistService.active);assertFalse(s.sessionApproved);
+        assertTrue(remote.toString().isEmpty());
+    }
+    @Test public void focusLossDiscardsInputPreview()throws Exception{
+        previewOnly();a.onWindowFocusChanged(false);assertNull(s.pending);
+        a.onWindowFocusChanged(true);waitMs(4000);
+        assertFalse(result().getBoolean("ok"));assertFalse(s.executing);
+    }
+    @Test public void networkLossDiscardsInputPreview()throws Exception{
+        previewOnly();receive(new JSONObject().put("event","offline"));
+        assertNull(s.pending);waitMs(4000);assertFalse(result().getBoolean("ok"));
+        assertFalse(s.verified);assertFalse(s.executing);
+    }
+    @Test public void controllerCancellationDiscardsPreview()throws Exception{
+        previewOnly();receive(new JSONObject().put("event","clear").put("id",id));
+        assertNull(s.pending);waitMs(4000);assertFalse(s.executing);
+        assertTrue(remote.toString().isEmpty());
     }
 }
