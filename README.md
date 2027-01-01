@@ -2,7 +2,17 @@
 
 在自己的 Android 13 手机上运行 MCP，通过系统自带的 `/system/bin/sh`、已经配对的 ADB 或手动开启的 Magisk 执行命令。预编译安装包适用于 **64 位 ARM 安卓和 Termux**。原生模式不用开启开发者选项、无线调试或 root。手机端运行时无需 Node.js、Python 或 Go。
 
-## 在手机上安装
+## Termux 一条命令安装并启动
+
+在普通 Termux 终端粘贴下方整行。无需提前下载、共享存储权限或 su。
+
+```sh
+(v=684d59aba847e7ad54b9a3628582cb275b8e1eb4; f=$(mktemp) && trap 'rm -f "$f"' EXIT && (curl -fL --connect-timeout 8 "https://raw.githubusercontent.com/agycliagent/-/$v/android-shell-mcp.sh" -o "$f" || curl -fL --retry 2 "https://cdn.jsdelivr.net/gh/agycliagent/-@$v/android-shell-mcp.sh" -o "$f") && echo "f8b4902b24b66d525de668a986b50a37f4f37d43e5c3aeeaf7324d9c95de4b4e  $f" | sha256sum -c - && sh "$f" --with-adb) && android-shell-mcp http --mode both
+```
+
+安装命令先从 GitHub 下载固定版本，连接失败时改从 jsDelivr 下载。只有完整脚本的 SHA-256 匹配才会运行。安装器自检通过后按需安装 android-tools 并启动本机服务。看到 `http://127.0.0.1:8765/mcp` 后保持终端开启，令牌只填到可信客户端。首次使用无线 ADB 仍需在手机设置里配对。按 Ctrl+C 停止，之后用 `android-shell-mcp http --mode both` 重新启动。
+
+## 手动安装或离线安装
 
 1. 把发行文件 `android-shell-mcp.sh` 保存到手机的 Download 目录，保持文件名不变。请使用可信渠道的安装包。源码中的 `install.sh` 是构建模板。
 2. 使用普通用户打开 [Termux](https://github.com/termux/termux-app#installation)。若无法访问下载目录，先执行 `termux-setup-storage`，确认 Android 存储权限。不要先执行 `su`。
