@@ -4,13 +4,53 @@
 
 ## Termux 一条命令安装并启动
 
-在普通 Termux 终端粘贴下方整行。无需提前下载、共享存储权限或 su。当前版本为 **1.0.1**。如果以前看到临时路径被当作“未知子命令”，请使用本页的新命令直接重装。
+在普通 Termux 终端粘贴下方整行。无需提前下载、共享存储权限或 su。当前版本为 **1.1.0**。如果以前看到临时路径被当作“未知子命令”，请使用本页的新命令直接重装。
 
 ```sh
-(v=423dc86b6ae662adabad0c9f3fb0ab654a3a651f; f=$(mktemp) && trap 'rm -f "$f"' EXIT && (curl -fL --connect-timeout 8 "https://raw.githubusercontent.com/agycliagent/-/$v/android-shell-mcp.sh" -o "$f" || curl -fL --retry 2 "https://cdn.jsdelivr.net/gh/agycliagent/-@$v/android-shell-mcp.sh" -o "$f") && echo "30f3da36395cd8306bc755aff670195ddf933a1a7063af02cc93b32cc2a3d27e  $f" | sha256sum -c - && sh "$f" --with-adb) && android-shell-mcp http --mode both
+(v=f5c57a7026b3935257ece32995ef419eb86a3d77; f=$(mktemp) && trap 'rm -f "$f"' EXIT && (curl -fL --connect-timeout 8 "https://raw.githubusercontent.com/agycliagent/-/$v/android-shell-mcp.sh" -o "$f" || curl -fL --retry 2 "https://cdn.jsdelivr.net/gh/agycliagent/-@$v/android-shell-mcp.sh" -o "$f") && echo "348d3da17c28ca8b83e55bdb0d7dfcd013a150b4c92edffd81f217e284031e59  $f" | sha256sum -c - && sh "$f" --with-adb) && android-shell-mcp http --mode both
 ```
 
 安装命令先从 GitHub 下载固定版本，连接失败时改从 jsDelivr 下载。只有完整脚本的 SHA-256 匹配才会运行。安装器自检通过后按需安装 android-tools 并启动本机服务。看到 `http://127.0.0.1:8765/mcp` 后保持终端开启，令牌只填到可信客户端。首次使用无线 ADB 仍需在手机设置里配对。按 Ctrl+C 停止，之后用 `android-shell-mcp http --mode both` 重新启动。
+
+## 临时远程协助（可选）
+
+使用专用的签名 MCP 客户端和受限的 `assist` 服务。不要把本机通用 shell 服务、ADB 端口或本机令牌转发到公网。手机和控制端需能访问 [Cloudflare Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)。这是临时的第三方中转，客户端到 Cloudflare 使用 HTTPS，Cloudflare 到手机使用加密隧道。Cloudflare 终止 TLS，能看到转发的内容。手机上的 cloudflared 只向随机回环端口转发 HTTP。请勿处理密码、验证码、支付或其他敏感内容。
+
+**控制端准备。** 在可信控制端的 Python 虚拟环境中，从仓库根目录运行以下命令。首次创建密钥时加 `--new-key`，以后省略。命令只输出公钥。妥善保管控制端私钥文件，切勿发给手机或提交到仓库。
+
+```sh
+python3 -m pip install -r controller/requirements.txt
+python3 controller/phone.py --new-key --key "$HOME/.phone-client/controller.key"
+```
+
+**手机启动。** 安装本版后按 Ctrl+C 关闭原有服务，将以下命令中的 `PUBLIC_KEY` 替换为已核对的 64 位十六进制公钥。只接受你信任的控制端提供的公钥。首次使用按需安装 Termux 的 cloudflared 软件包。
+
+```sh
+(command -v cloudflared >/dev/null || pkg install -y cloudflared) && android-shell-mcp assist --mode both --quick-tunnel --controller-key PUBLIC_KEY
+```
+
+**验证。** 等待“临时隧道已连通”，将本次协助地址单独交给控制端。控制端把下面的示例地址换成实际地址，首先检查已注册的工具，再验证终端身份。服务只接受控制端签名的 MCP 请求，签名绑定本次会话和请求正文。`/session` 返回公开随机值和时间，不授予调用权限。
+
+```sh
+url='https://example.trycloudflare.com/mcp'
+python3 controller/phone.py --key "$HOME/.phone-client/controller.key" --url "$url"
+python3 controller/phone.py --key "$HOME/.phone-client/controller.key" --url "$url" phone_identity
+```
+
+手机上核对命令 `id`，愿意执行才在 Termux 输入本次显示的六位确认码并回车，其他输入或超过 40 秒即拒绝。确认码无需告诉控制端。控制端收到退出码 0 和手机安装自检一致的 UID 才表示远程验证完成。每次调用工具都需重新确认。
+
+| 远程工具 | 作用 | 前提 |
+|---|---|---|
+| `phone_identity` | 执行固定命令 `id` | `both` 和 `local` 使用 Termux 身份，`adb` 模式使用已连接的 ADB |
+| `phone_display` | 读取屏幕分辨率 | 以下五项要求 `both` 或 `adb` 模式和已连接的本机 ADB |
+| `phone_settings` | 打开系统设置首页 | 同上 |
+| `phone_key` | 按一次主页、返回或最近任务键 | 同上 |
+| `phone_tap` | 在指定坐标点击一次 | 同上 |
+| `phone_swipe` | 在指定坐标间滑动一次 | 同上 |
+
+远程协助不提供自由 shell、su、截屏或自动授权。首次使用无线 ADB 请按下文配对，并确认唯一在线设备就是本机。触屏操作以批准时的实际画面为准，建议分屏显示 Termux 和目标应用，留意软键盘和弹窗。无法确认目标时请拒绝。请求超时后先检查实际状态，避免重复操作。
+
+按 Ctrl+C 或等待服务启动满 60 分钟，协助进程和该隧道会停止，已安装的软件和 ADB 配对保留。新会话会生成新地址并作废上次的签名。第三方服务、网络限制或系统结束 Termux 均可能导致中断。请勿公开分享协助地址。
 
 ## 手动安装或离线安装
 
@@ -95,7 +135,7 @@ stdio 把命令授权交给客户端，默认没有额外的手机确认。请�
 
 存在多个目标时先查看 `adb devices -l`，重启服务并加 `--serial 实际序列号`。未指定序列号时首次调用只接受唯一在线目标，之后会固定该序列号。有多个列表项、离线、未授权或目标变更都会报错。无线端口可能在重启或切换网络后变化，需要重连并重启 MCP。序列号不是硬件身份凭证，请自己核对目标。不要对公网开放 ADB。
 
-## 工具与权限
+## 本机模式工具与权限
 
 | 工具 | 开启条件 | 实际权限 |
 |---|---|---|
@@ -126,10 +166,12 @@ sh tests/installer.sh
 go build -o android-shell-mcp .
 python3 tests/adb_integration.py ./android-shell-mcp
 python3 tests/http_integration.py ./android-shell-mcp
+python3 tests/assist_integration.py ./android-shell-mcp
+python3 tests/quick_assist.py ./android-shell-mcp
 sh scripts/release.sh
 ```
 
-Python 集成测试在开发机使用 `mcp==1.29.0`、`httpx` 和 `pexpect`。有 Google Platform-Tools 的开发机还可运行 `python3 tests/adb_peer.py ./android-shell-mcp`，使用独立的本地 adb server 与模拟设备通信。模拟设备只用于测试。交付前的检测范围和真机验收步骤见 [验证记录](VERIFICATION.md)。
+Python 集成测试在开发机使用 `mcp==1.29.0`、`httpx`、`cryptography>=41` 和 `pexpect`。有 Google Platform-Tools 的开发机还可运行 `python3 tests/adb_peer.py ./android-shell-mcp`，使用独立的本地 adb server 与模拟设备通信。模拟设备只用于测试。交付前的检测范围和真机验收步骤见 [验证记录](VERIFICATION.md)。
 
 ## 选型依据
 
