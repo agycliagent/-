@@ -1,0 +1,7 @@
+/dist/
+/android-shell-mcp
+*.previous
+*.log
+*.token
+.env
+__pycache__/
