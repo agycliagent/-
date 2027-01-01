@@ -4,10 +4,10 @@
 
 ## Termux 一条命令安装并启动
 
-在普通 Termux 终端粘贴下方整行。无需提前下载、共享存储权限或 su。
+在普通 Termux 终端粘贴下方整行。无需提前下载、共享存储权限或 su。当前版本为 **1.0.1**。如果以前看到临时路径被当作“未知子命令”，请使用本页的新命令直接重装。
 
 ```sh
-(v=684d59aba847e7ad54b9a3628582cb275b8e1eb4; f=$(mktemp) && trap 'rm -f "$f"' EXIT && (curl -fL --connect-timeout 8 "https://raw.githubusercontent.com/agycliagent/-/$v/android-shell-mcp.sh" -o "$f" || curl -fL --retry 2 "https://cdn.jsdelivr.net/gh/agycliagent/-@$v/android-shell-mcp.sh" -o "$f") && echo "f8b4902b24b66d525de668a986b50a37f4f37d43e5c3aeeaf7324d9c95de4b4e  $f" | sha256sum -c - && sh "$f" --with-adb) && android-shell-mcp http --mode both
+(v=423dc86b6ae662adabad0c9f3fb0ab654a3a651f; f=$(mktemp) && trap 'rm -f "$f"' EXIT && (curl -fL --connect-timeout 8 "https://raw.githubusercontent.com/agycliagent/-/$v/android-shell-mcp.sh" -o "$f" || curl -fL --retry 2 "https://cdn.jsdelivr.net/gh/agycliagent/-@$v/android-shell-mcp.sh" -o "$f") && echo "30f3da36395cd8306bc755aff670195ddf933a1a7063af02cc93b32cc2a3d27e  $f" | sha256sum -c - && sh "$f" --with-adb) && android-shell-mcp http --mode both
 ```
 
 安装命令先从 GitHub 下载固定版本，连接失败时改从 jsDelivr 下载。只有完整脚本的 SHA-256 匹配才会运行。安装器自检通过后按需安装 android-tools 并启动本机服务。看到 `http://127.0.0.1:8765/mcp` 后保持终端开启，令牌只填到可信客户端。首次使用无线 ADB 仍需在手机设置里配对。按 Ctrl+C 停止，之后用 `android-shell-mcp http --mode both` 重新启动。
