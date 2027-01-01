@@ -12,7 +12,7 @@ import org.junit.runner.RunWith;
 public class PublicTest extends BehaviorTest {
     @Override @org.junit.Before public void setUp(){
         super.setUp();
-        text("尚未设置");click("配对控制端");
+        text("首次配对");click("配对控制端");
         AlertDialog d=alert();
         EditText input=find(d.getWindow().getDecorView(),EditText.class,null);
         assertEquals("",input.getText().toString());

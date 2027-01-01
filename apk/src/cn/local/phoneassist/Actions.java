@@ -8,6 +8,8 @@ import android.os.Build;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.View;
+import android.view.WindowInsets;
+import android.graphics.Insets;
 import org.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -38,6 +40,23 @@ final class Actions {
         return (x<app.left&&u<app.left)||(x>=app.right&&u>=app.right)
             ||(y<app.top&&v<app.top)||(y>=app.bottom&&v>=app.bottom);
     }
+    // Re-evaluate these bounds at approval. The phone owner still needs to
+    // check which application and controls are actually visible in the other pane.
+    static void validatePane(AssistService.Request req,Rect screen,Rect safe,Rect self,
+                             int rotation,int gap,int x,int y,int u,int v){
+        if(self.isEmpty()||!screen.contains(self)||!safe.contains(x,y)||!safe.contains(u,v))
+            throw new IllegalArgumentException("坐标靠近系统栏或超出屏幕，已拒绝");
+        Rect buffer=new Rect(self);buffer.inset(-gap,-gap);
+        boolean vertical=buffer.left<=screen.left&&buffer.right>=screen.right&&
+                (buffer.top<=screen.top||buffer.bottom>=screen.bottom);
+        boolean horizontal=buffer.top<=screen.top&&buffer.bottom>=screen.bottom&&
+                (buffer.left<=screen.left||buffer.right>=screen.right);
+        if(!vertical&&!horizontal)throw new IllegalArgumentException("请使用系统分屏，暂不支持浮窗");
+        if(!sameOutsidePane(buffer,x,y,u,v))throw new IllegalArgumentException("操作与协助窗口或分隔线重叠，已拒绝");
+        String shape=screen.toShortString()+self.toShortString()+safe.toShortString()+":"+rotation;
+        if(req.geometry==null)req.geometry=shape;
+        else if(!req.geometry.equals(shape))throw new IllegalArgumentException("窗口已变化，请重新发起操作");
+    }
     static Operation plan(Activity a,AssistService.Request req,boolean gestures){
         JSONObject p=req.params;
         switch(req.tool){
@@ -57,7 +76,7 @@ final class Actions {
         }
         boolean tap=req.tool.equals("phone_tap");
         if(!tap&&!req.tool.equals("phone_swipe"))throw new IllegalArgumentException("不支持的操作");
-        if(!a.isInMultiWindowMode())throw new IllegalArgumentException("需要先将目标应用与手机协助分屏，再重新发起操作");
+        if(!a.isInMultiWindowMode())throw new IllegalArgumentException("需要先将目标应用与手机协助分屏，再核对目标位置");
         Rect screen=screen(a);
         int x=number(p,tap?"x":"x1",0,screen.width()-1);
         int y=number(p,tap?"y":"y1",0,screen.height()-1);
@@ -66,7 +85,20 @@ final class Actions {
         View decor=a.getWindow().getDecorView();
         int[] pos=new int[2];decor.getLocationOnScreen(pos);
         Rect self=new Rect(pos[0],pos[1],pos[0]+decor.getWidth(),pos[1]+decor.getHeight());
-        if(self.isEmpty()||!sameOutsidePane(self,x,y,u,v))throw new IllegalArgumentException("操作与协助窗口重叠，已拒绝");
+        float density=a.getResources().getDisplayMetrics().density;
+        int margin=Math.round(12*density),bar=Math.round(28*density);
+        Rect safe=new Rect(screen);
+        safe.inset(margin,bar);
+        if(Build.VERSION.SDK_INT>=30){
+            Insets in=a.getWindowManager().getMaximumWindowMetrics().getWindowInsets()
+                    .getInsetsIgnoringVisibility(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+            safe.left=Math.max(safe.left,in.left);safe.top=Math.max(safe.top,in.top);
+            safe.right=Math.min(safe.right,screen.right-in.right);
+            safe.bottom=Math.min(safe.bottom,screen.bottom-in.bottom);
+        }
+        if(decor.getDisplay()==null||decor.getDisplay().getDisplayId()!=android.view.Display.DEFAULT_DISPLAY)
+            throw new IllegalArgumentException("仅支持手机主屏幕");
+        validatePane(req,screen,safe,self,decor.getDisplay().getRotation(),margin,x,y,u,v);
         String from="("+x+", "+y+")";
         if(tap)return new Operation("点击另一窗口","屏幕坐标 "+from+"。确认该位置安全后再允许。","tap "+x+" "+y);
         int ms=number(p,"duration_ms",50,3000);

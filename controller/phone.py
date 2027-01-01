@@ -1,18 +1,33 @@
 """One-shot, signed MCP client. Private key bytes stay on the controller machine."""
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
+import ssl
+import sys
 import time
-from urllib.parse import urlsplit
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from mcp import ClientSession
+from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import McpError
+
+HANDSHAKE_SECONDS = 12
+CALL_SECONDS = 80  # Covers the phone's 55 s approval deadline and the response.
+RETRY_DELAYS = (0.4, 1.2)
+
+
+class ControllerError(RuntimeError):
+    """A fixed diagnostic safe to display, with no server data or key paths."""
+
 
 ALLOWED = {"phone_identity", "phone_display", "phone_key", "phone_settings",
            "phone_tap", "phone_swipe"}
@@ -29,16 +44,14 @@ def load_key(path, create=False):
 
 
 def base_url(url):
-    parts = urlsplit(url)
-    if (parts.username is not None or parts.password is not None or parts.query
-            or parts.fragment or parts.path not in ("", "/", "/mcp")):
-        raise ValueError("Expected only the HTTPS endpoint, with optional /mcp")
-    remote = (parts.scheme == "https" and parts.port in (None, 443)
-              and re.fullmatch(r"[a-z0-9-]+\.trycloudflare\.com", parts.hostname or ""))
-    loopback = (parts.scheme == "http" and parts.hostname == "127.0.0.1" and parts.port)
-    if not (remote or loopback):
-        raise ValueError("Use a secure Quick Tunnel URL or an authorized local port")
-    return f"{parts.scheme}://{parts.netloc}"
+    # Check the original ASCII spelling before any URL parser can strip
+    # whitespace, normalize escapes or discard an empty query/fragment.
+    match = re.fullmatch(
+        r"(https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com(?::443)?"
+        r"|http://127\.0\.0\.1:([1-9][0-9]{0,4}))(?:/mcp|/)?", url)
+    if not match or (match[2] and int(match[2]) > 65535):
+        raise ValueError("请使用手机最新的 HTTPS 协助地址或本机 127.0.0.1 测试端口。")
+    return match[1]
 
 
 class Proof(httpx.Auth):
@@ -65,64 +78,239 @@ class Proof(httpx.Auth):
 async def get_challenge(client, root):
     # An empty, unsigned request can never invoke a tool. Only accept the
     # expected 401 challenge, and never automatically replay a tool call.
-    response = await client.post(root + "/mcp", json={})
-    if response.status_code != 401:
-        response.raise_for_status()
-        raise RuntimeError("MCP server did not require controller authentication")
-    header = response.headers.get("WWW-Authenticate", "")
-    match = re.fullmatch(r'PhoneSignature challenge="([0-9a-f]{48}\.[0-9]{1,12})"', header)
-    if match:
-        return match.group(1)
-    if not header and response.text.strip() == "controller proof required":
-        # Legacy 1.1.0 server. Only the public challenge can come from here.
-        legacy = await client.get(root + "/session")
+    root = base_url(root)
+    request = client.build_request("POST", root + "/mcp", json={})
+    response = await client.send(request, stream=True, auth=None, follow_redirects=False)
+    try:
+        # Check the status before reading the body. A dropped error page must
+        # not turn a definitive 403 or redirect into a retryable read error.
+        if response.status_code != 401:
+            response.raise_for_status()
+            raise RuntimeError("MCP server did not require controller authentication")
+        header = response.headers.get("WWW-Authenticate", "")
+        match = re.fullmatch(r'PhoneSignature challenge="([0-9a-f]{48}\.[0-9]{1,12})"', header)
+        if match:
+            # Drain the small reply to reuse the TLS connection.
+            await response.aread()
+            return match.group(1)
+        if header or (await response.aread()).strip() != b"controller proof required":
+            raise RuntimeError("Missing or malformed phone authentication challenge")
+    finally:
+        await response.aclose()
+    # Legacy 1.1.0 server. Only the public challenge can come from here.
+    request = client.build_request("GET", root + "/session")
+    legacy = await client.send(request, stream=True, auth=None, follow_redirects=False)
+    try:
         legacy.raise_for_status()
+        await legacy.aread()
         return legacy.text
-    raise RuntimeError("Missing or malformed phone authentication challenge")
+    finally:
+        await legacy.aclose()
+
+
+class _Client(httpx.AsyncClient):
+    # The SDK uses stream() for signed RPCs and can consume transport errors in
+    # its background writer. Keep the original cause for status/timeout handling.
+    failure = None
+    tool_sent = False
+
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
+        rpc = kwargs.get("json", {})
+        if method != "POST" or rpc.get("method") not in {
+                "initialize", "notifications/initialized", "tools/list", "tools/call"}:
+            raise ControllerError("手机返回了不支持的 MCP 会话。")
+        if rpc["method"] == "tools/call":
+            if self.tool_sent:
+                raise ControllerError("已阻止重复发送工具调用。")
+            self.tool_sent = True
+        try:
+            async with super().stream(method, url, **kwargs) as response:
+                response.raise_for_status()
+                # This server is stateless JSON only. An unexpected 202, HTML
+                # page or mismatched id otherwise leaves the SDK waiting for a reply.
+                if "mcp-session-id" in response.headers:
+                    raise ControllerError("请确认地址指向手机协助服务。")
+                if "id" in rpc:
+                    mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if response.status_code != 200 or mime != "application/json":
+                        raise ControllerError("手机返回的响应格式无效，请核对最新协助地址。")
+                    msg = types.JSONRPCMessage.model_validate_json(await response.aread()).root
+                    if not isinstance(msg, (types.JSONRPCResponse, types.JSONRPCError)) or msg.id != rpc["id"]:
+                        raise ControllerError("手机响应与请求不匹配。")
+                yield response
+        except Exception as exc:
+            self.failure = exc
+            raise
+
+
+@asynccontextmanager
+async def _connection(root):
+    # SDK 1.29 logs raw transport exceptions, including signed URLs, when
+    # notifications fail. Do not silence unrelated clients in other tasks.
+    active = ContextVar("phone_connection", default=False)
+    token = active.set(True)
+
+    def outside_call(record):
+        return not active.get()
+
+    logs = [logging.getLogger(name) for name in ("mcp.client.streamable_http", "httpx")]
+    for log in logs:
+        log.addFilter(outside_call)
+    try:
+        async with _Client(timeout=httpx.Timeout(CALL_SECONDS, connect=8), follow_redirects=False,
+                           trust_env=root.startswith("https://")) as client:
+            yield client
+    finally:
+        for log in logs:
+            log.removeFilter(outside_call)
+        active.reset(token)
+
+
+def _tls_error(error):
+    cause = error
+    while cause is not None:
+        if isinstance(cause, ssl.SSLError):
+            return True
+        cause = cause.__cause__
+    # Backends can wrap SSL exceptions without retaining their original type.
+    return isinstance(error, httpx.ConnectError) and any(
+        word in str(error).lower() for word in ("ssl", "certificate", "tls"))
+
+
+def _diagnose(error):
+    """Return only a fixed message and whether a new handshake is safe."""
+    if isinstance(error, ControllerError):
+        return str(error), False
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if status == 401:
+            return "签名验证失败（401），请核对手机配对的控制端公钥及本次协助地址。", False
+        if status == 403:
+            return "访问被拒绝（403），请核对最新协助地址和网络访问权限。", False
+        if status in (404, 410, 530):
+            return "协助地址可能已过期，请从手机复制最新地址。", False
+        if 300 <= status < 400:
+            return "协助地址发生重定向，已停止连接。", False
+        if status in (502, 503, 504):
+            return f"临时通道不可用（{status}），请检查手机是否仍在线。", True
+        return f"连接失败（HTTP {status}），请检查手机上的协助状态。", False
+    if _tls_error(error):
+        return "TLS 验证失败，请检查证书、设备时间和网络。", False
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+        return "等待手机响应超时，请核对协助状态和网络。", True
+    if isinstance(error, httpx.ConnectError) and getattr(error.__cause__, "errno", None) == socket.EAI_NONAME:
+        return "无法解析协助地址，地址可能已过期，请从手机重新复制。", False
+    if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
+        return "无法连接手机，请检查网络和最新协助地址。", True
+    if isinstance(error, McpError) and error.error.code == -32602:
+        return "工具或参数无效，请核对手机模式和参数。", False
+    return "手机协助响应无效，请核对地址及客户端版本。", False
+
+
+async def _discover(session):
+    hello = await session.initialize()
+    names = sorted(t.name for t in (await session.list_tools()).tools)
+    if (hello.serverInfo.name != "android-phone-assist" or not names
+            or not set(names) <= ALLOWED or len(names) != len(set(names))):
+        raise ControllerError("对端不是受限的手机协助服务，已停止连接。")
+    return {"name": hello.serverInfo.name, "version": hello.serverInfo.version, "tools": names}
 
 
 async def invoke(url, key, tool="list", params=None):
     if tool != "list" and tool not in ALLOWED:
-        raise ValueError("Unknown assistance tool")
+        raise ValueError("不支持此协助工具。")
     root = base_url(url)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(85, connect=12), follow_redirects=False) as client:
-        client.auth = Proof(key, await get_challenge(client, root))
-        async with streamable_http_client(root + "/mcp", http_client=client,
-                                          terminate_on_close=False) as (reader, writer, _):
-            async with ClientSession(reader, writer) as mcp:
-                hello = await mcp.initialize()
-                names = sorted(t.name for t in (await mcp.list_tools()).tools)
-                if (hello.serverInfo.name != "android-phone-assist" or not names
-                        or not set(names) <= ALLOWED or len(names) != len(set(names))):
-                    raise RuntimeError("Not a restricted phone assistance server")
-                if tool == "list":
-                    return {"name": hello.serverInfo.name, "version": hello.serverInfo.version, "tools": names}
-                if tool not in names:
-                    raise ValueError("Tool unavailable in this mode")
-                result = await mcp.call_tool(tool, params or {})
-                return result.model_dump(mode="json", exclude_none=True)
+    for delay in (0, *RETRY_DELAYS):
+        if delay:
+            await asyncio.sleep(delay)
+        async with _connection(root) as client:
+            calling = False
+            try:
+                deadline = time.monotonic() + HANDSHAKE_SECONDS
+                challenge = await asyncio.wait_for(get_challenge(client, root), HANDSHAKE_SECONDS)
+                client.auth = Proof(key, challenge)
+                async with streamable_http_client(root + "/mcp", http_client=client,
+                                                  terminate_on_close=False) as (reader, writer, _):
+                    async with ClientSession(reader, writer) as session:
+                        info = await asyncio.wait_for(_discover(session), deadline - time.monotonic())
+                        if tool == "list":
+                            return info
+                        if tool not in info["tools"]:
+                            raise ControllerError("当前手机模式未提供此工具。")
+                        calling = True  # No retries beyond this point, even on SDK-internal errors.
+                        result = await asyncio.wait_for(session.call_tool(tool, params or {}), CALL_SECONDS)
+                        return result.model_dump(mode="json", exclude_none=True)
+            except Exception as exc:
+                # AnyIO can wrap session failures in nested exception groups.
+                error = client.failure or exc
+                while getattr(error, "exceptions", None):
+                    error = error.exceptions[0]
+                message, temporary = _diagnose(error)
+                if calling:
+                    message += " 本次请求未重发，请先在手机核实执行结果。"
+                if calling or not temporary:
+                    break
+    raise ControllerError(message) from None
+
+
+def _tool_error(result):
+    text = " ".join(item.get("text", "") for item in result.get("content", []))
+    if "timed out" in text or "超时" in text:
+        return "手机确认超时，请检查手机上的协助状态。"
+    if any(word in text for word in ("declined", "denied on the local terminal", "已拒绝", "已在手机拒绝")):
+        return "手机已拒绝本次操作。"
+    if "awaiting local approval" in text:
+        return "手机正等待确认另一项操作。"
+    if "invalid" in text:
+        return "操作参数无效，请核对输入。"
+    return "手机未能完成操作，请在手机上查看原因。"
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse normally echoes invalid argument values, including URLs.
+        self.exit(2, "参数错误，请运行 --help 查看用法。\n")
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = _Parser(description=__doc__)
     p.add_argument("--key", type=Path, required=True)
     p.add_argument("--new-key", action="store_true")
     p.add_argument("--url")
     p.add_argument("tool", nargs="?", default="list", choices=sorted(ALLOWED | {"list"}))
     p.add_argument("params", nargs="?", default="{}")
     opts = p.parse_args()
-    key = load_key(opts.key, opts.new_key)
-    if not opts.url:
+    try:
+        key = load_key(opts.key, opts.new_key)
+    except (OSError, ValueError):
+        raise ControllerError("密钥文件不可用，请检查文件、0600 权限及是否重复使用 --new-key。") from None
+    if opts.url is None:
         print(key.public_key().public_bytes_raw().hex())
         return
-    params = json.loads(opts.params)
-    if not isinstance(params, dict):
-        p.error("params must be a JSON object")
+    try:
+        base_url(opts.url)
+        params = json.loads(opts.params)
+        if not isinstance(params, dict):
+            raise ValueError()
+    except ValueError:
+        raise ControllerError("请检查协助地址及 JSON 对象格式的工具参数。") from None
     result = asyncio.run(invoke(opts.url, key, opts.tool, params))
-    print(json.dumps(result, ensure_ascii=False))
     if result.get("isError"):
+        print(json.dumps({"isError": True, "content": [{"type": "text", "text": _tool_error(result)}]},
+                         ensure_ascii=False))
         raise SystemExit(1)
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    main()
+    # SDK exception logs can include untrusted responses and request headers.
+    logging.disable(logging.CRITICAL)
+    try:
+        main()
+    except ControllerError as error:
+        sys.exit(str(error))
+    except KeyboardInterrupt:
+        sys.exit("已取消，请在手机核实未完成的操作。")
+    except Exception:
+        sys.exit("连接失败，请检查控制端环境及手机协助状态。")

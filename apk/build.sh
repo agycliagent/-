@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 : "${ASSIST_KEYSTORE:?Path to private release keystore}"
 : "${ASSIST_PASSWORD_FILE:?Path to file holding keystore password}"
 tunnel=${TUNNEL_DIR:-"$PWD/dist/android-tunnel"}
-out=${APK_OUTPUT:-"$PWD/dist/PhoneAssist-1.2.0-arm64.apk"}
+out=${APK_OUTPUT:-"$PWD/dist/PhoneAssist-1.3.0-arm64.apk"}
 export PATH="$BUILD_TOOLS:$PATH"
 mkdir -p dist
 sumfile="$PWD/apk/tunnel/SHA256SUMS"

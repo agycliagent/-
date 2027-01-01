@@ -118,12 +118,12 @@ public class BehaviorTest {
         confirm(again,DialogInterface.BUTTON_NEGATIVE);
     }
 
-    @Test public void cancelRootAndCancelSession() {
+    @Test public void cancelRootAndNoAutoStart() {
         Switch sw=find(root(),Switch.class,null);
         assertFalse(sw.isChecked());sw.performClick();idle();
         confirm(alert(),DialogInterface.BUTTON_NEGATIVE);
         assertFalse(sw.isChecked());
-        click("开始协助");confirm(alert(),DialogInterface.BUTTON_NEGATIVE);
+        a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});idle();
         assertFalse(AssistService.launching);
         assertNull(AssistService.active);
         assertNull(shadowOf(app).getNextStartedService());
@@ -131,14 +131,14 @@ public class BehaviorTest {
 
     @Test public void launchWithoutNotificationPermission() throws Exception {
         shadowOf(app).denyPermissions(post);
-        click("开始协助");confirm(alert(),DialogInterface.BUTTON_POSITIVE);
+        click("开始协助并复制地址");
         assertFalse(AssistService.launching);
         a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_DENIED});idle();
         assertTrue(AssistService.launching);
         Intent i=shadowOf(app).getNextStartedService();
         assertNotNull(i);
         assertTrue(AssistService.validKey(i.getStringExtra("key")));
-        assertFalse(i.getBooleanExtra("gestures",true));
+        assertFalse(i.getBooleanExtra("gestures",true));assertTrue(i.getBooleanExtra("copy",false));
         assertFalse(button("正在启动").isEnabled());
         shadowOf(a.getSystemService(NotificationManager.class)).setNotificationsEnabled(false);
         AssistService.launching=false;
@@ -147,7 +147,7 @@ public class BehaviorTest {
     }
     @Test public void launchWithNotificationPermission() {
         shadowOf(app).grantPermissions(post);
-        click("开始协助");confirm(alert(),DialogInterface.BUTTON_POSITIVE);
+        click("开始协助并复制地址");
         Intent i=shadowOf(app).getNextStartedService();
         assertNotNull(i);assertEquals(AssistService.class.getName(),i.getComponent().getClassName());
         assertTrue(AssistService.launching);
@@ -285,7 +285,7 @@ public class BehaviorTest {
         String testUrl="https://example-reconnected.trycloudflare.com/mcp";
         receive(new JSONObject().put("event","online").put("url",testUrl));
         assertSame(s,AssistService.active);assertEquals(expires,s.expires);
-        assertEquals(testUrl,s.url);text("协助已开启");text("已连接，等待控制端请求");
+        assertEquals(testUrl,s.url);text("协助已开启");text("等待验证");
         assertNotNull(button("复制协助地址"));assertNull(s.pending);
         assertNull(find(root(),Button.class,"允许一次"));
     }
@@ -306,5 +306,119 @@ public class BehaviorTest {
         assertNull(AssistService.active);assertNull(s.pending);
         assertNull(find(root(),Button.class,"允许一次"));
         text("会话已到期");assertTrue(shadowOf(s).isStoppedBySelf());
+    }
+
+    @Test public void rotatedDuringPermission() throws Exception {
+        // A test fixture models prior approval. The fixture does not execute su.
+        Field f=MainActivity.class.getDeclaredField("startState");f.setAccessible(true);
+        Object state=f.get(a);Field root=state.getClass().getDeclaredField("root");
+        root.setAccessible(true);root.set(state,true);
+        shadowOf(app).denyPermissions(post);click("开始协助");assertFalse(AssistService.launching);
+        ac.recreate();a=ac.get();idle();
+        a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});idle();
+        Intent launch=shadowOf(app).getNextStartedService();
+        assertNotNull(launch);
+        assertTrue(launch.getBooleanExtra("gestures",false));
+        a.onRequestPermissionsResult(27,new String[]{post},new int[]{PackageManager.PERMISSION_GRANTED});idle();
+        assertNull(shadowOf(app).getNextStartedService());
+    }
+    @Test public void notifyPermissionNotAskedAgain(){
+        shadowOf(app).denyPermissions(post);
+        a.getSharedPreferences("controller",0).edit().putBoolean("askedNotification",true).commit();
+        click("开始协助");assertTrue(AssistService.launching);
+        assertNotNull(shadowOf(app).getNextStartedService());
+    }
+    @Test public void channelMuted() throws Exception {
+        session(false);
+        NotificationManager nm=a.getSystemService(NotificationManager.class);
+        nm.deleteNotificationChannel(AssistService.CHANNEL);
+        nm.createNotificationChannel(new NotificationChannel(AssistService.CHANNEL,"test",NotificationManager.IMPORTANCE_NONE));
+        AssistService.changed();idle();
+        text("未开启通知");click("打开通知设置");
+        Intent settings=shadowOf(a).getNextStartedActivity();
+        assertEquals(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS,settings.getAction());
+    }
+    @Test public void onlineDoesNotImplyVerified()throws Exception{
+        session(false);assertFalse(s.verified);text("等待验证");
+        receive(new JSONObject().put("event","verified"));assertTrue(s.verified);text("控制端已验证");
+        receive(new JSONObject().put("event","offline"));assertFalse(s.verified);
+        receive(new JSONObject().put("event","retry").put("attempt",2));text("第 2 次");
+        receive(request("phone_display","{}"));assertNull(s.pending);assertFalse(result().getBoolean("ok"));
+    }
+    @Test public void clipboardAndShare()throws Exception{
+        session(false);
+        ClipboardManager cb=a.getSystemService(ClipboardManager.class);
+        cb.setPrimaryClip(ClipData.newPlainText("existing","preserve"));
+        assertFalse(s.copied);s.autoCopy=true;AssistService.changed();idle();
+        assertTrue(s.copied);assertFalse(s.autoCopy);
+        assertEquals(s.url,cb.getPrimaryClip().getItemAt(0).getText().toString());
+        assertTrue(cb.getPrimaryClip().getDescription().getExtras().getBoolean("android.content.extra.IS_SENSITIVE"));
+        text("地址已复制");
+        cb.setPrimaryClip(ClipData.newPlainText("existing","preserve"));
+        receive(new JSONObject().put("event","verified"));
+        assertEquals("preserve",cb.getPrimaryClip().getItemAt(0).getText().toString());
+        click("分享地址");Intent chooser=shadowOf(a).getNextStartedActivity();
+        assertEquals(Intent.ACTION_CHOOSER,chooser.getAction());
+        Intent send=chooser.getParcelableExtra(Intent.EXTRA_INTENT);
+        assertEquals(s.url,send.getStringExtra(Intent.EXTRA_TEXT));
+        assertNull(send.getPackage());
+    }
+    @Test public void hiddenNeverCopies()throws Exception{
+        session(false);
+        ClipboardManager cb=a.getSystemService(ClipboardManager.class);
+        cb.setPrimaryClip(ClipData.newPlainText("existing","preserve"));
+        s.autoCopy=true;a.onUserLeaveHint();ac.pause();AssistService.changed();idle();
+        ac.resume().windowFocusChanged(true);idle();
+        assertFalse(s.copied);
+        assertEquals("preserve",cb.getPrimaryClip().getItemAt(0).getText().toString());
+    }
+    @Test public void rejectFromNotificationOnlyOnce()throws Exception{
+        session(false);receive(request("phone_display","{}"));
+        Notification n=notification();assertEquals(2,n.actions.length);
+        Intent reject=shadowOf(n.actions[1].actionIntent).getSavedIntent();
+        assertEquals(AssistService.DENY,reject.getAction());assertTrue(shadowOf(n.actions[1].actionIntent).isImmutable());
+        s.onStartCommand(reject,0,2);idle();assertNull(s.pending);assertFalse(result().getBoolean("ok"));
+        receive(request("phone_display","{}").put("id",String.join("",Collections.nCopies(32,"4"))));
+        s.onStartCommand(reject,0,3);assertNotNull(s.pending);
+        click("拒绝");
+    }
+    @Test public void disconnectAndPipeBreak()throws Exception{
+        session(false);receive(request("phone_display","{}"));
+        Field input=AssistService.class.getDeclaredField("input");
+        input.setAccessible(true);((BufferedWriter)input.get(s)).close();
+        receive(new JSONObject().put("event","offline"));
+        assertNull(AssistService.active);assertEquals("连接已中断",AssistService.status);
+    }
+    @Test public void resizeAndSystemBarsAreRejected()throws Exception{
+        AssistService.Request r=new AssistService.Request(request("phone_tap","{x:500,y:1350}"));
+        Rect screen=new Rect(0,0,1080,1920),safe=new Rect(30,90,1050,1830);
+        Rect own=new Rect(0,0,1080,900);
+        Actions.validatePane(r,screen,safe,own,0,24,500,1350,500,1350);
+        assertThrows(IllegalArgumentException.class,()->Actions.validatePane(r,screen,safe,new Rect(0,0,1080,770),0,24,500,1350,500,1350));
+        assertThrows(IllegalArgumentException.class,()->Actions.validatePane(r,screen,safe,own,2,24,500,1350,500,1350));
+        assertThrows(IllegalArgumentException.class,()->Actions.validatePane(r,screen,safe,own,0,24,500,1350,500,1885));
+        assertThrows(IllegalArgumentException.class,()->Actions.validatePane(r,screen,safe,own,0,24,500,917,500,1350));
+        assertThrows(IllegalArgumentException.class,()->Actions.validatePane(r,screen,safe,new Rect(50,100,800,900),0,24,500,1350,500,1350));
+    }
+    @Test public void suspendedRequestExpiresOnResume()throws Exception{
+        session(false);receive(request("phone_display","{}"));ac.pause();
+        waitMs(42000);ac.resume().windowFocusChanged(true);idle();
+        assertNull(s.pending);assertFalse(result().getBoolean("ok"));
+    }
+
+    @Test public void diagnosticsExcludeRawData() throws Exception {
+        session(false);
+        receive(new JSONObject().put("event","error").put("message","域名异常 https://example-test.trycloudflare.com/mcp private-marker"));
+        click("复制诊断信息");
+        String report=a.getSystemService(ClipboardManager.class).getPrimaryClip().getItemAt(0).getText().toString();
+        assertTrue(report.contains("域名解析失败"));
+        assertFalse(report.contains("example-test"));assertFalse(report.contains("private-marker"));
+    }
+    @Test public void staleStopCannotCloseNewSession() throws Exception {
+        session(false);
+        Intent old=shadowOf(notification().actions[0].actionIntent).getSavedIntent();
+        old.putExtra("session",old.getIntExtra("session",0)+1);
+        s.onStartCommand(old,0,2);
+        assertSame(s,AssistService.active);
     }
 }

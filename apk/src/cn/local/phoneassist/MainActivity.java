@@ -20,7 +20,23 @@ public final class MainActivity extends Activity {
     private final Handler main=new Handler(Looper.getMainLooper());
     private final Runnable observe=this::render;
     private final Runnable tick=new Runnable(){public void run(){clock();main.postDelayed(this,500);}};
-    private boolean foreground,root,busy;
+    // Survives rotation only. Never restore a launch or Magisk choice after process death.
+    private static final class StartState {
+        MainActivity owner;
+        boolean root,busy,requesting,afterPermission;
+        long validUntil;
+        String expectedKey="";
+    }
+    private StartState startState;
+    private boolean foreground;
+    private String bundled="";
+    private AlertDialog dialog;
+    @Override public Object onRetainNonConfigurationInstance(){return startState;}
+    @Override protected void onDestroy(){
+        if(startState.owner==this)startState.owner=null;
+        if(dialog!=null)dialog.dismiss();
+        super.onDestroy();
+    }
     private String key="";
     private SharedPreferences prefs;
     private ScrollView scroll;
@@ -67,14 +83,16 @@ public final class MainActivity extends Activity {
     private AlertDialog show(AlertDialog.Builder b){
         AlertDialog d=b.create();
         d.setOnShowListener(x->d.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true));
-        d.show();return d;
+        d.show();dialog=d;return d;
     }
 
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         prefs=getSharedPreferences("controller",MODE_PRIVATE);
-        String bundled="";
+        Object kept=getLastNonConfigurationInstance();
+        startState=kept instanceof StartState?(StartState)kept:new StartState();
+        startState.owner=this;
         try(BufferedReader f=new BufferedReader(new InputStreamReader(getAssets().open("controller.pub")))){
             String v=f.readLine();if(AssistService.validKey(v))bundled=v;
         }catch(IOException ignored){}
@@ -85,33 +103,49 @@ public final class MainActivity extends Activity {
         scroll.addView(content,new ScrollView.LayoutParams(-1,-2));setContentView(scroll);
     }
     @Override protected void onResume(){
-        super.onResume();foreground=true;AssistService.observer=observe;render();tick.run();
+        super.onResume();foreground=true;
+        if(AssistService.active!=null)AssistService.active.checkRequest();
+        AssistService.observer=observe;
+        if(startState.afterPermission)launch();
+        render();tick.run();
     }
     @Override protected void onPause(){
         foreground=false;main.removeCallbacks(tick);
         if(AssistService.observer==observe)AssistService.observer=null;
         super.onPause();
     }
+    @Override protected void onUserLeaveHint(){
+        if(AssistService.active!=null)AssistService.active.autoCopy=false;
+        super.onUserLeaveHint();
+    }
+    @Override public void onWindowFocusChanged(boolean focused){
+        super.onWindowFocusChanged(focused);
+        if(focused&&foreground&&AssistService.active!=null&&AssistService.active.autoCopy)render();
+    }
     private void render(){
         if(!foreground)return;
         content.removeAllViews();time=null;allow=null;
         AssistService svc=AssistService.active;
         boolean live=svc!=null,ready=live&&!svc.url.isEmpty();
+        boolean paired=AssistService.validKey(key);
+        boolean waiting=startState.requesting||startState.busy||AssistService.launching;
+        if(ready&&svc.autoCopy&&!svc.verified&&svc.pending==null&&SystemClock.elapsedRealtime()<svc.expires&&hasWindowFocus()
+                &&Actions.unlocked(this))copy(svc,false);
         AssistService.Request prev=review;
         review=live?svc.pending:null;
         LinearLayout brand=row(content,0);
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.assist);
         brand.addView(icon,lp(dp(34),dp(34),0));space(brand);
         stretch(label(brand,"手机协助",20,INK,true,0));
-        label(brand,"MCP   1.2.0",12,MUTED,true,0);
+        label(brand,"MCP   1.3.0",12,MUTED,true,0);
         if(review!=null){
             View decor=getWindow().getDecorView();
             if((review.tool.equals("phone_tap")||review.tool.equals("phone_swipe"))&&!decor.isLaidOut()){
-                final AssistService.Request waiting=review;
+                final AssistService.Request waitingReview=review;
                 decor.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener(){
                     public void onGlobalLayout(){
                         decor.getViewTreeObserver().removeOnGlobalLayoutListener(this);
-                        if(foreground&&svc.pending==waiting)render();
+                        if(foreground&&svc.pending==waitingReview)render();
                     }
                 });
             }else approval(svc,review);
@@ -120,58 +154,92 @@ public final class MainActivity extends Activity {
         LinearLayout head=row(hero,0);
         LinearLayout names=new LinearLayout(this);names.setOrientation(LinearLayout.VERTICAL);
         head.addView(names,new LinearLayout.LayoutParams(0,-2,1));
-        label(names,ready?"●   在线":live?"●   连接中":"○   待机",13,MINT,true,0);
-        label(names,ready?"协助已开启":live?"建立连接中":"准备连接",25,Color.WHITE,true,8);
+        boolean linked=ready&&svc.verified;
+        label(names,linked?"●   签名有效":ready?"●   等待验证":live?"●   连接中":"○   待机",13,MINT,true,0);
+        label(names,linked?"控制端已验证":ready?"协助已开启":live?"建立连接中":paired?"准备连接":"首次配对",
+                24,Color.WHITE,true,8);
         if(live&&review==null)time=label(names,"",14,0xFFD0E6DF,false,8);
-        if(!live)label(names,"单次会话最长 60 分钟",13,0xFFD0E6DF,false,8);
-        head.addView(new Orbit(this,ready),lp(dp(78),dp(90),0));
+        if(!live)label(names,paired?"单次会话最长 60 分钟":"仅需设置一次",13,0xFFD0E6DF,false,8);
+        if(getResources().getConfiguration().screenWidthDp>=340)
+            head.addView(new Orbit(this,linked),lp(dp(73),dp(81),0));
         if(ready){
-            TextView address=label(hero,svc.url,14,Color.WHITE,false,18);
-            address.setTypeface(Typeface.MONOSPACE);address.setLineSpacing(dp(3),1);
-            action(hero,"复制协助地址",MINT,INK,15,()->copy(svc));
+            if(!linked){
+                label(hero,svc.copied?"地址已复制，回到原对话粘贴并发送。":"把临时地址发到原对话，等待控制端验证。",15,Color.WHITE,true,14);
+                if(!svc.diagnostic.isEmpty())label(hero,svc.diagnostic,13,0xFFD0E6DF,false,6);
+            }else label(hero,"已收到配对控制端的签名请求，无需重复发送地址。",14,Color.WHITE,false,14);
+            TextView address=label(hero,svc.url,13,0xFFD0E6DF,false,12);
+            address.setTypeface(Typeface.MONOSPACE);address.setLineSpacing(dp(2),1);
+            LinearLayout options=row(hero,14);
+            Button again=action(options,"复制协助地址",MINT,INK,0,()->copy(svc,true));
+            stretch(again);space(options);
+            Button share=action(options,"分享地址",0xFF30534F,Color.WHITE,0,()->share(svc));
+            stretch(share);
         }else if(!live){
-            boolean paired=AssistService.validKey(key);
-            Button start=action(hero,AssistService.launching?"正在启动…":paired?"开始协助":"配对控制端",
-                    MINT,INK,18,()->{if(paired)confirmStart();else pair();});
-            start.setEnabled(!busy&&!AssistService.launching);
-        }
+            if(paired){
+                label(hero,"Cloudflare 将提供临时公网地址，可见转发内容。每次操作由你确认。",14,0xFFDAEBE6,false,12);
+                if(startState.root)label(hero,"本次已开启 Magisk 按键与手势",14,MINT,true,8);
+            }else label(hero,"粘贴可信控制端的公钥即可配对，不需要密码。",14,0xFFDAEBE6,false,14);
+            String primary=AssistService.launching?"正在启动…":startState.requesting?"等待系统授权…":
+                    startState.busy?"等待 Magisk…":paired?"开始协助并复制地址":"配对控制端";
+            Button start=action(hero,primary,MINT,INK,16,()->{if(paired)beginLaunch();else pair();});
+            start.setEnabled(!waiting);start.setAlpha(waiting?.72f:1f);
+        }else label(hero,AssistService.status,14,0xFFDAEBE6,false,12);
         if(live)action(content,"停止协助",0xFFFBE6E1,RED,12,()->svc.finish("协助已停止"));
-        if(!AssistService.status.isEmpty()){
+        if(!AssistService.status.isEmpty()&&(!live||ready)
+                &&!AssistService.status.equals("地址已生成，等待控制端验证")
+                &&!AssistService.status.equals("已收到控制端的有效签名")){
             TextView state=label(content,AssistService.status,14,live?TEAL:MUTED,false,12);
             state.setPadding(dp(4),0,dp(4),0);
         }
-        if(live&&!getSystemService(NotificationManager.class).areNotificationsEnabled())
+        if((!live&&!AssistService.lastIssue.isEmpty())||
+                (live&&!linked&&(!svc.diagnostic.isEmpty()&&!EndpointCheck.OK.equals(svc.diagnostic)
+                &&!svc.diagnostic.contains("正在")||AssistService.status.contains("中断")))){
+            action(content,"复制诊断信息",PALE,TEAL,10,this::diagnostics);
+        }
+        if(live&&!svc.hasAlerts()){
             label(content,"未开启通知，请保持此页面可见，以免错过确认。",14,RED,false,10);
+            action(content,"打开通知设置",PALE,TEAL,10,this::notifications);
+        }
         LinearLayout rights=panel(content,Color.WHITE,16,18);
         label(rights,"操作权限",17,INK,true,0);
-        label(rights,"基础操作",15,TEAL,true,16);
-        label(rights,"读取应用身份、查看屏幕尺寸、打开系统设置。每次操作都由你确认。",14,MUTED,false,5);
-        View rule=new View(this);rule.setBackgroundColor(0xFFE9EFED);rights.addView(rule,lp(-1,dp(1),16));
-        boolean extra=live?svc.gestures:root;
-        LinearLayout line=row(rights,12);
+        label(rights,"基础操作",15,TEAL,true,14);
+        label(rights,"无需 Root，可查身份和屏幕尺寸或打开设置。",14,MUTED,false,5);
+        View rule=new View(this);rule.setBackgroundColor(0xFFE9EFED);rights.addView(rule,lp(-1,dp(1),14));
+        boolean extra=live?svc.gestures:startState.root;
+        LinearLayout line=row(rights,10);
         stretch(label(line,"按键与手势",15,INK,true,0));
         if(live)label(line,extra?"本次已开启":"已关闭",14,TEAL,true,0);
-        else {
-            Switch sw=new Switch(this);sw.setChecked(root);sw.setEnabled(!busy&&!AssistService.launching);
+        else{
+            Switch sw=new Switch(this);sw.setChecked(startState.root);sw.setEnabled(!waiting&&paired);
             sw.setContentDescription("启用 Magisk 按键与手势");
             sw.setFilterTouchesWhenObscured(true);sw.setShowText(false);
-            sw.setOnClickListener(v->{sw.setChecked(root);if(root){root=false;render();}else askRoot();});
-            line.addView(sw,lp(-2,dp(48),0));
+            sw.setOnClickListener(v->{
+                sw.setChecked(startState.root);
+                if(startState.root){startState.root=false;AssistService.status="";render();}
+                else askRoot();
+            });
+            line.addView(sw,lp(dp(60),dp(48),0));
         }
-        label(rights,busy?"正在等待 Magisk 授权…":extra?"已允许申请单次按键。点击与滑动仅限分屏的另一侧。":"可选，需要 Magisk 授权。开启后可申请单次按键、点击或滑动。",14,MUTED,false,3);
-        LinearLayout profile=panel(content,Color.WHITE,12,18);
-        label(profile,"控制端公钥",16,INK,true,0);
-        boolean paired=AssistService.validKey(key);
-        TextView pin=label(profile,paired?key.substring(0,12)+" ··· "+key.substring(56):"尚未设置",14,MUTED,false,8);
-        pin.setTypeface(Typeface.MONOSPACE);
-        if(!live)action(profile,paired?"核对或更换公钥":"输入公钥",PALE,TEAL,14,this::pair);
-        label(content,"协助地址仅发给可信控制端。Cloudflare 负责加密中转，可见转发内容。请勿用于密码、支付或安全授权。",13,MUTED,false,16);
+        label(rights,startState.busy?"正在等待 Magisk 授权…":extra?"点击、滑动仅限分屏另一侧。请先核对目标窗口。":
+                live?"如需手势，请停止后再打开此开关。":"可选。需要时再打开并授权 Magisk。",14,MUTED,false,3);
+        if(paired){
+            LinearLayout profile=panel(content,Color.WHITE,12,18);
+            label(profile,"控制端公钥",16,INK,true,0);
+            TextView pin=label(profile,key.substring(0,12)+" ··· "+key.substring(56),14,MUTED,false,8);
+            pin.setTypeface(Typeface.MONOSPACE);
+            if(!live){
+                Button edit=action(profile,"核对或更换公钥",PALE,TEAL,14,this::pair);edit.setEnabled(!waiting);
+            }
+        }
+        label(content,"只把地址发给可信控制端。请勿通过协助操作密码、支付或安全授权。",13,MUTED,false,16);
         clock();
-        if(prev!=review||ready)scroll.post(()->scroll.scrollTo(0,0));
+        if(prev!=review||ready||!live)scroll.post(()->scroll.scrollTo(0,0));
     }
     private void clock(){
         AssistService s=AssistService.active;
-        if(time==null||s==null)return;
+        if(s==null)return;
+        if(SystemClock.elapsedRealtime()>=s.expires){s.finish("会话已到期");return;}
+        if(time==null)return;
         long now=SystemClock.elapsedRealtime();
         if(review!=null){
             long sec=Math.max(0,(review.deadline-now+999)/1000);
@@ -209,74 +277,118 @@ public final class MainActivity extends Activity {
             stretch(allow);
         }
     }
-    private void copy(AssistService svc){
+    private void copy(AssistService svc,boolean explicit){
         if(svc!=AssistService.active||svc.url.isEmpty())return;
-        ClipData clip=ClipData.newPlainText("临时协助地址",svc.url);
-        PersistableBundle params=new PersistableBundle();
-        params.putBoolean("android.content.extra.IS_SENSITIVE",true);
-        clip.getDescription().setExtras(params);
-        getSystemService(ClipboardManager.class).setPrimaryClip(clip);
-        if(Build.VERSION.SDK_INT<33)toast("已复制协助地址");
+        svc.autoCopy=false;
+        try{
+            ClipData clip=ClipData.newPlainText("临时协助地址",svc.url);
+            PersistableBundle params=new PersistableBundle();
+            params.putBoolean("android.content.extra.IS_SENSITIVE",true);
+            clip.getDescription().setExtras(params);
+            getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+            svc.copied=true;
+            if(explicit){if(Build.VERSION.SDK_INT<33)toast("已复制协助地址");render();}
+        }catch(RuntimeException e){svc.copied=false;toast("无法复制，请使用分享地址");}
     }
-    private void confirmStart(){
-        if(busy||AssistService.active!=null||AssistService.launching)return;
-        show(new AlertDialog.Builder(this).setTitle("开始本次协助？")
-            .setMessage("将通过 Cloudflare 创建临时公网地址。中转方可看到转发的内容。仅接受已配对控制端的签名请求，所有操作仍需你逐次确认。\n\n"
-                +(root?"本次开启 Magisk 按键与手势。":"本次仅开放基础操作。")+"可随时从通知栏停止。")
-            .setNegativeButton("取消",null).setPositiveButton("开始连接",(d,w)->{
-                if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
-                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},27);
-                else launch();
-            }));
+    private void share(AssistService svc){
+        if(svc!=AssistService.active||svc.url.isEmpty())return;
+        Intent send=new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,svc.url);
+        try{startActivity(Intent.createChooser(send,"仅分享给可信控制端"));}
+        catch(RuntimeException e){toast("无法打开分享菜单，请复制地址");}
+    }
+    // Diagnostic fields are allowlisted. Never copy raw errors, addresses, keys or tool arguments.
+    private void diagnostics(){
+        AssistService svc=AssistService.active;
+        String phase=svc==null?AssistService.lastIssue:svc.verified?"已验证":svc.url.isEmpty()?"中继未连接":
+            EndpointCheck.OK.equals(svc.diagnostic)?"手机已回测":EndpointCheck.BLOCKED.equals(svc.diagnostic)?"网络拦截":
+            EndpointCheck.TLS.equals(svc.diagnostic)?"证书错误":"外网未验证";
+        String report="手机协助 1.3.0 · Android API "+Build.VERSION.SDK_INT+" · "+phase+
+            (svc==null?"":svc.hasAlerts()?" · 通知已开":" · 通知已关");
+        try{
+            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("协助诊断",report));
+            toast("已复制诊断，不含地址和公钥");
+        }catch(RuntimeException e){toast(report);}
+    }
+    private void notifications(){
+        Intent i=new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName());
+        try{startActivity(i);}catch(RuntimeException e){toast("请在系统设置中开启应用通知");}
+    }
+    private void beginLaunch(){
+        if(!foreground||!Actions.unlocked(this)||startState.busy||startState.requesting
+                ||AssistService.active!=null||AssistService.launching||!AssistService.validKey(key))return;
+        startState.expectedKey=key;
+        startState.validUntil=SystemClock.elapsedRealtime()+120000;
+        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
+                &&!prefs.getBoolean("askedNotification",false)){
+            prefs.edit().putBoolean("askedNotification",true).apply();
+            startState.requesting=true;render();
+            try{requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},27);return;}
+            catch(RuntimeException e){startState.requesting=false;}
+        }
+        launch();
     }
     @Override public void onRequestPermissionsResult(int request,String[] perms,int[] results){
         super.onRequestPermissionsResult(request,perms,results);
-        if(request==27){
-            launch();
-        }
+        if(request!=27||!startState.requesting)return;
+        startState.requesting=false;
+        if(foreground)launch();else startState.afterPermission=true;
     }
     private void launch(){
-        if(!AssistService.validKey(key)||AssistService.active!=null||AssistService.launching)return;
+        startState.afterPermission=false;
+        if(!AssistService.validKey(key)||!key.equals(startState.expectedKey)||AssistService.active!=null||AssistService.launching)return;
+        startState.expectedKey="";
+        if(!Actions.unlocked(this)||SystemClock.elapsedRealtime()>=startState.validUntil){
+            AssistService.status="已取消启动，请解锁后重新点击";render();return;
+        }
         try{
             AssistService.launching=true;
-            startForegroundService(new Intent(this,AssistService.class).putExtra("key",key).putExtra("gestures",root));
-            root=false;render();
-        }catch(Exception e){AssistService.launching=false;AssistService.status="未能启动，请回到前台重试";render();}
+            startForegroundService(new Intent(this,AssistService.class).putExtra("key",key)
+                    .putExtra("gestures",startState.root).putExtra("copy",true));
+            startState.root=false;render();
+        }catch(RuntimeException e){AssistService.launching=false;AssistService.status="未能启动，请回到前台重试";render();}
     }
     private void askRoot(){
+        if(!foreground||startState.busy||!AssistService.validKey(key))return;
         show(new AlertDialog.Builder(this).setTitle("允许本次使用 Magisk？")
-        .setMessage("应用会先请求执行 id -u 验证授权。之后只允许固定按键及分屏手势，仍需你逐次确认。\n\nMagisk 授予的是应用级 Root 权限。建议选择临时授权，结束后可在 Magisk 中撤销。")
+        .setMessage("应用会先执行 id -u 验证授权。之后只接受固定按键及分屏手势，每次仍需你确认。\n\nMagisk 授予的是应用级 Root 权限。建议选择临时授权，用完后可在 Magisk 撤销。")
         .setNegativeButton("取消",null).setPositiveButton("验证授权",(d,w)->{
-            busy=true;render();
+            StartState state=startState;
+            if(!foreground||state.busy||AssistService.active!=null)return;
+            state.busy=true;render();
             new Thread(()->{
                 boolean yes=false;
                 try{yes=Actions.testRoot();}catch(Exception ignored){}
                 final boolean success=yes;
-                runOnUiThread(()->{
-                    if(isDestroyed()||isFinishing())return;
-                    busy=false;root=success;
-                    AssistService.status=success?"已验证 Magisk，下一次连接可用":"未获得 Root，仍可使用基础操作";
-                    render();
+                main.post(()->{
+                    state.busy=false;
+                    if(AssistService.active!=null||AssistService.launching)return;
+                    state.root=success;
+                    AssistService.status=success?"已验证 Magisk，本次连接可用":"未获得 Root，仍可使用基础操作";
+                    if(state.owner!=null)state.owner.render();
                 });
             },"local-root-check").start();
         }));
     }
     private void pair(){
-        if(AssistService.active!=null||AssistService.launching)return;
+        if(AssistService.active!=null||AssistService.launching||startState.busy||startState.requesting)return;
         EditText text=new EditText(this);text.setText(key);text.setTypeface(Typeface.MONOSPACE);
         text.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         text.setTextSize(15);text.setMinLines(3);text.setSelectAllOnFocus(true);
         text.setHint("64 位十六进制公钥");
         FrameLayout inputBox=new FrameLayout(this);inputBox.setPadding(dp(22),dp(12),dp(22),dp(4));inputBox.addView(text);
-        AlertDialog dialog=show(new AlertDialog.Builder(this).setTitle("配对控制端")
+        AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle("配对控制端")
             .setMessage("只填写可信控制端的公钥。请勿粘贴私钥、密码或验证码。")
             .setView(inputBox)
-            .setNegativeButton("取消",null).setPositiveButton("保存",null));
+            .setNegativeButton("取消",null).setPositiveButton("保存",null);
+        if(AssistService.validKey(bundled)&&!bundled.equals(key))builder.setNeutralButton("恢复预置",null);
+        AlertDialog dialog=show(builder);
+        if(dialog.getButton(AlertDialog.BUTTON_NEUTRAL)!=null)dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->text.setText(bundled));
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             String s=text.getText().toString().trim().toLowerCase(Locale.ROOT);
             if(!AssistService.validKey(s)){text.setError("请输入完整的 64 位十六进制公钥");return;}
             if(AssistService.active!=null||AssistService.launching)return;
-            prefs.edit().putString("public",s).apply();key=s;root=false;dialog.dismiss();render();
+            prefs.edit().putString("public",s).apply();key=s;startState.root=false;AssistService.status="公钥已保存";dialog.dismiss();render();
         });
     }
     private static final class Orbit extends View{
