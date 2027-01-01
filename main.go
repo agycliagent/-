@@ -16,7 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const version = "1.0.0"
+const version = "1.0.1"
 
 //go:embed THIRD_PARTY_NOTICES.txt
 var thirdPartyNotices string
@@ -185,7 +185,11 @@ func start(ctx context.Context, args []string) error {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := start(ctx, os.Args[1:]); err != nil && !errors.Is(err, context.Canceled) {
+	args := os.Args[1:]
+	if runtime.GOOS == "android" {
+		args = androidArguments(os.Args, os.Getenv(termuxExecutable))
+	}
+	if err := start(ctx, args); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

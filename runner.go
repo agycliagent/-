@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -68,6 +69,9 @@ func (in commandInput) validate() (time.Duration, error) {
 func run(ctx context.Context, native bool, file string, args ...string) (result, error) {
 	var stdout, stderr limitedWriter
 	cmd := exec.CommandContext(ctx, file, args...)
+	if !native && runtime.GOOS == "android" && file == "adb" && cmd.Err == nil {
+		prepareTermuxADB(cmd, os.Getenv("PREFIX"), os.Getenv(termuxExecutable))
+	}
 	if native {
 		cmd.Dir = "/"
 		cmd.Env = []string{"PATH=" + systemPath, "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "LANG=C.UTF-8"}

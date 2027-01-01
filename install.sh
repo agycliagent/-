@@ -49,7 +49,7 @@ sed '1,/^__ANDROID_MCP_PAYLOAD__$/d' "$0" | base64 -d | gzip -dc > "$stage/new" 
 digest=$(sha256sum "$stage/new")
 [ "${digest%% *}" = "$expected" ] || fail 'SHA-256 校验失败，未替换原版本。'
 chmod 700 "$stage/new"
-"$stage/new" doctor --mode local || fail '本机自检失败，未替换原版本。若系统禁止执行，请使用官方 Termux。'
+"$stage/new" doctor --mode local || fail '本机自检未通过，未替换原版本。请查看上方输出。'
 if [ "$with_adb" = yes ] && ! command -v adb >/dev/null 2>&1; then
   command -v pkg >/dev/null 2>&1 || fail '当前终端没有 pkg，请使用 Termux 或省略 --with-adb。'
   pkg install -y android-tools
